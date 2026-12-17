@@ -7,15 +7,24 @@ import {
   Eye,
   EyeOff,
   Home,
+  MapPin,
   MinusCircle,
   ScanSearch,
   Trash2,
 } from 'lucide-react';
 import { AnnotatedPhoto } from '../components/AnnotatedPhoto';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { ConservationCard } from '../components/ConservationCard';
+import { fetchConservationInfo } from '../lib/api';
 import { formatDetectionDateTime } from '../lib/formatters';
 import { SCHEMA_LIMITS } from '../lib/schemaLimits';
-import type { DetectionRecord, IdentifiedAnimal, UserPreferences } from '../types/faunexis';
+import type {
+  ConservationInfo,
+  DetectionRecord,
+  IdentifiedAnimal,
+  SightingDraft,
+  UserPreferences,
+} from '../types/faunexis';
 
 interface ResultsScreenProps {
   record: DetectionRecord;
@@ -26,6 +35,8 @@ interface ResultsScreenProps {
   onBack: () => void;
   onGoHome: () => void;
   onAnalyzeAnother: () => void;
+  onOpenConservation: () => void;
+  onReportSighting: (draft: SightingDraft) => void;
   onToggleSave: (record: DetectionRecord, userNotes: string) => Promise<void>;
   onSaveNotes: (record: DetectionRecord, userNotes: string) => Promise<void>;
   onDelete: (record: DetectionRecord) => Promise<void>;
@@ -75,6 +86,8 @@ export const ResultsScreen: React.FC<ResultsScreenProps> = ({
   onBack,
   onGoHome,
   onAnalyzeAnother,
+  onOpenConservation,
+  onReportSighting,
   onToggleSave,
   onSaveNotes,
   onDelete,
@@ -85,6 +98,10 @@ export const ResultsScreen: React.FC<ResultsScreenProps> = ({
   const [notesSavedNotice, setNotesSavedNotice] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [conservationInfo, setConservationInfo] = useState<ConservationInfo | null>(null);
+  const [conservationLoading, setConservationLoading] = useState(false);
+  const [conservationError, setConservationError] = useState<string | null>(null);
+  const [conservationRetryTick, setConservationRetryTick] = useState(0);
 
   useEffect(() => {
     setSelectedIndex(0);
@@ -94,6 +111,45 @@ export const ResultsScreen: React.FC<ResultsScreenProps> = ({
 
   const activeAnimal: IdentifiedAnimal | null =
     record.animals.length > 0 ? record.animals[selectedIndex] ?? record.animals[0] : null;
+
+  const activeSci = activeAnimal?.scientificName ?? '';
+  const activeCommon = activeAnimal?.commonName ?? '';
+  const activeIdentStatus = activeAnimal?.identificationStatus ?? 'uncertain';
+
+  useEffect(() => {
+    if (!activeCommon || activeIdentStatus !== 'identified') {
+      setConservationInfo(null);
+      setConservationLoading(false);
+      setConservationError(null);
+      return;
+    }
+    const controller = new AbortController();
+    setConservationLoading(true);
+    setConservationError(null);
+    void fetchConservationInfo(
+      { scientificName: activeSci || null, commonName: activeCommon },
+      controller.signal,
+    )
+      .then((data) => {
+        if (!controller.signal.aborted) {
+          setConservationInfo(data);
+        }
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        setConservationError(
+          err instanceof Error ? err.message : 'Could not verify conservation status right now.',
+        );
+        setConservationInfo(null);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setConservationLoading(false);
+        }
+      });
+
+    return () => controller.abort();
+  }, [activeSci, activeCommon, activeIdentStatus, conservationRetryTick]);
 
   const isPositive =
     record.status === 'identified' || record.status === 'multiple_identified';
@@ -158,7 +214,27 @@ export const ResultsScreen: React.FC<ResultsScreenProps> = ({
           Back
         </button>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
+          {activeAnimal && (
+            <button
+              type="button"
+              onClick={() =>
+                onReportSighting({
+                  animalName: activeAnimal.commonName,
+                  scientificName: activeAnimal.scientificName,
+                  conservationStatus: conservationInfo?.statusCode ?? 'UNAVAILABLE',
+                  isSensitive: Boolean(conservationInfo?.isSensitive),
+                  imageDataUrl: record.imageDataUrl,
+                  thumbnailDataUrl: record.thumbnailDataUrl,
+                  description: notesDraft.trim() || undefined,
+                })
+              }
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-line bg-white px-4 py-2 text-sm font-semibold text-forest-800 hover:bg-forest-50 whitespace-nowrap transition-colors"
+            >
+              <MapPin className="h-4 w-4" aria-hidden="true" />
+              Report sighting
+            </button>
+          )}
           <button
             type="button"
             disabled={saving}
@@ -473,6 +549,14 @@ export const ResultsScreen: React.FC<ResultsScreenProps> = ({
                       {activeAnimal.additionalInfo.diet}
                     </dd>
                   </div>
+                  {activeAnimal.additionalInfo.behaviour && (
+                    <div className="py-4">
+                      <dt className="text-xs font-medium text-ink-500">Behaviour</dt>
+                      <dd className="mt-1 text-sm leading-relaxed text-ink-900">
+                        {activeAnimal.additionalInfo.behaviour}
+                      </dd>
+                    </div>
+                  )}
                   <div className="pt-4">
                     <dt className="text-xs font-medium text-ink-500">General characteristics</dt>
                     <dd className="mt-1 text-sm leading-relaxed text-ink-900">
@@ -481,6 +565,18 @@ export const ResultsScreen: React.FC<ResultsScreenProps> = ({
                   </div>
                 </dl>
               </section>
+
+              {/* C2. Verified Conservation Status & Protection */}
+              <ConservationCard
+                info={conservationInfo}
+                loading={conservationLoading}
+                error={conservationError}
+                generalThreats={activeAnimal.additionalInfo.generalThreats}
+                protectionNotes={activeAnimal.additionalInfo.protectionNotes}
+                uncertainIdentification={activeAnimal.identificationStatus === 'uncertain'}
+                onRetry={() => setConservationRetryTick((t) => t + 1)}
+                onOpenGuide={onOpenConservation}
+              />
 
               {/* D. Interesting Facts */}
               {activeAnimal.additionalInfo.interestingFacts.length > 0 && (

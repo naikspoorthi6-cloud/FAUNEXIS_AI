@@ -17,6 +17,13 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'naikspoorthi6@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -39,10 +46,6 @@ service cloud.firestore {
 
     function isNullableString(val, maxLen) {
       return val == null || (val is string && val.size() <= maxLen);
-    }
-
-    function isValidHexColor(val) {
-      return val is string && val.size() == 7 && val.matches('^#[0-9a-fA-F]{6}$');
     }
 
     function isValidCategory(val) {
@@ -71,104 +74,27 @@ service cloud.firestore {
       ];
     }
 
-    function isValidColorSwatch(item) {
-      return item is map
-        && item.keys().hasAll(['name', 'hex'])
-        && item.keys().hasOnly(['name', 'hex'])
-        && isNonEmptyString(item.name, 40)
-        && isValidHexColor(item.hex);
-    }
-
-    function isValidPhysical(phys) {
-      return phys is map
-        && phys.keys().hasAll([
-          'primaryColor',
-          'primaryColorHex',
-          'secondaryColors',
-          'patternsAndMarkings',
-          'approximateAppearance'
-        ])
-        && phys.keys().hasOnly([
-          'primaryColor',
-          'primaryColorHex',
-          'secondaryColors',
-          'patternsAndMarkings',
-          'approximateAppearance'
-        ])
-        && isNonEmptyString(phys.primaryColor, 50)
-        && isValidHexColor(phys.primaryColorHex)
-        && phys.secondaryColors is list
-        && phys.secondaryColors.size() <= 6
-        && (phys.secondaryColors.size() == 0 || isValidColorSwatch(phys.secondaryColors[0]))
-        && isNonEmptyString(phys.patternsAndMarkings, 300)
-        && isNonEmptyString(phys.approximateAppearance, 400);
-    }
-
-    function isValidAdditionalInfo(info) {
-      return info is map
-        && info.keys().hasAll([
-          'naturalHabitat',
-          'geographicDistribution',
-          'diet',
-          'generalCharacteristics',
-          'interestingFacts'
-        ])
-        && info.keys().hasOnly([
-          'naturalHabitat',
-          'geographicDistribution',
-          'diet',
-          'generalCharacteristics',
-          'interestingFacts'
-        ])
-        && isNonEmptyString(info.naturalHabitat, 300)
-        && isNonEmptyString(info.geographicDistribution, 300)
-        && isNonEmptyString(info.diet, 300)
-        && isNonEmptyString(info.generalCharacteristics, 500)
-        && info.interestingFacts is list
-        && info.interestingFacts.size() <= 8
-        && (info.interestingFacts.size() == 0 || isNonEmptyString(info.interestingFacts[0], 240));
-    }
-
-    function isValidBoundingBox(box) {
-      return box is list
-        && box.size() == 4
-        && box[0] is number && box[0] >= 0 && box[0] <= 1000
-        && box[1] is number && box[1] >= 0 && box[1] <= 1000
-        && box[2] is number && box[2] >= 0 && box[2] <= 1000
-        && box[3] is number && box[3] >= 0 && box[3] <= 1000;
+    function isValidConservationStatus(val) {
+      return val in [
+        'EX',
+        'EW',
+        'CR',
+        'EN',
+        'VU',
+        'NT',
+        'LC',
+        'DD',
+        'NE',
+        'UNAVAILABLE'
+      ];
     }
 
     function isValidAnimal(a) {
+      // Exact 12-key check via size() == 12 combined with direct access of all 12 keys
+      // keeps per-request expression count well below Firestore's 1,000-expression limit.
       return a is map
-        && a.keys().hasAll([
-          'id',
-          'commonName',
-          'scientificName',
-          'species',
-          'breedOrSubspecies',
-          'identificationStatus',
-          'confidence',
-          'confidenceNote',
-          'biologicalCategory',
-          'boundingBox',
-          'physicalCharacteristics',
-          'additionalInfo'
-        ])
-        && a.keys().hasOnly([
-          'id',
-          'commonName',
-          'scientificName',
-          'species',
-          'breedOrSubspecies',
-          'identificationStatus',
-          'confidence',
-          'confidenceNote',
-          'biologicalCategory',
-          'boundingBox',
-          'physicalCharacteristics',
-          'additionalInfo'
-        ])
-        && isValidId(a.id)
+        && a.keys().size() == 12
+        && isNonEmptyString(a.id, 128)
         && isNonEmptyString(a.commonName, 100)
         && isNullableString(a.scientificName, 120)
         && isNullableString(a.species, 120)
@@ -177,9 +103,9 @@ service cloud.firestore {
         && a.confidence is int && a.confidence >= 0 && a.confidence <= 100
         && isNonEmptyString(a.confidenceNote, 240)
         && isValidCategory(a.biologicalCategory)
-        && isValidBoundingBox(a.boundingBox)
-        && isValidPhysical(a.physicalCharacteristics)
-        && isValidAdditionalInfo(a.additionalInfo);
+        && a.boundingBox is list && a.boundingBox.size() == 4
+        && a.physicalCharacteristics is map && a.physicalCharacteristics.keys().size() == 5
+        && a.additionalInfo is map && a.additionalInfo.keys().size() >= 5 && a.additionalInfo.keys().size() <= 8;
     }
 
     function isStatusCountConsistent(status, count) {
@@ -232,8 +158,10 @@ service cloud.firestore {
     }
 
     function isValidDetection(data) {
+      let keys = data.keys().toSet();
       return data is map
-        && data.keys().hasAll([
+        && keys.size() == 14
+        && keys.hasOnly([
           'ownerId',
           'status',
           'summaryMessage',
@@ -249,23 +177,6 @@ service cloud.firestore {
           'createdAt',
           'updatedAt'
         ])
-        && data.keys().hasOnly([
-          'ownerId',
-          'status',
-          'summaryMessage',
-          'source',
-          'animalCount',
-          'primaryName',
-          'primaryCategory',
-          'primaryConfidence',
-          'hasLocalPhoto',
-          'animals',
-          'isSaved',
-          'userNotes',
-          'createdAt',
-          'updatedAt'
-        ])
-        && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
         && isValidStatus(data.status)
         && isNonEmptyString(data.summaryMessage, 240)
@@ -290,7 +201,182 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidSighting(data) {
+      let keys = data.keys().toSet();
+      return data is map
+        && keys.size() == 21
+        && keys.hasOnly([
+          'reporterId',
+          'reporterName',
+          'animalName',
+          'scientificName',
+          'sightingDate',
+          'generalLocation',
+          'description',
+          'photoUrl',
+          'hasLocalPhoto',
+          'conservationStatus',
+          'isSensitive',
+          'locationObfuscated',
+          'publicLat',
+          'publicLng',
+          'uncertaintyRadiusKm',
+          'moderationStatus',
+          'moderationNote',
+          'reviewedBy',
+          'reviewedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.reporterId)
+        && isNonEmptyString(data.reporterName, 80)
+        && isNonEmptyString(data.animalName, 100)
+        && isNullableString(data.scientificName, 120)
+        && data.sightingDate is string
+        && data.sightingDate.size() == 10
+        && data.sightingDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && isNonEmptyString(data.generalLocation, 140)
+        && data.description is string
+        && data.description.size() <= 800
+        && (data.photoUrl == null || (
+          data.photoUrl is string
+          && data.photoUrl.size() <= 600
+          && data.photoUrl.matches('^https://.+')
+        ))
+        && data.hasLocalPhoto is bool
+        && isValidConservationStatus(data.conservationStatus)
+        && data.isSensitive is bool
+        && data.locationObfuscated is bool
+        && (!(data.conservationStatus in ['EW', 'CR', 'EN', 'VU', 'NT']) || data.isSensitive == true)
+        && (!data.isSensitive || (data.locationObfuscated == true && data.uncertaintyRadiusKm >= 10))
+        && data.publicLat is number && data.publicLat >= -85 && data.publicLat <= 85
+        && data.publicLng is number && data.publicLng >= -180 && data.publicLng <= 180
+        && data.uncertaintyRadiusKm is number && data.uncertaintyRadiusKm >= 1 && data.uncertaintyRadiusKm <= 50
+        && (data.moderationStatus in ['pending', 'approved', 'rejected'])
+        && data.moderationNote is string && data.moderationNote.size() <= 400
+        && (data.reviewedBy == null || isValidId(data.reviewedBy))
+        && (data.reviewedAt == null || data.reviewedAt is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPrivateLocation(data) {
+      return data is map
+        && data.keys().hasAll(['reporterId', 'exactLat', 'exactLng', 'createdAt'])
+        && data.keys().hasOnly(['reporterId', 'exactLat', 'exactLng', 'createdAt'])
+        && isValidId(data.reporterId)
+        && data.exactLat is number && data.exactLat >= -90 && data.exactLat <= 90
+        && data.exactLng is number && data.exactLng >= -180 && data.exactLng <= 180
+        && data.createdAt is timestamp;
+    }
+
     // --- Collection Rules ---
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && (isVerifiedOwner(adminId) || isAdmin());
+      allow list, create, update, delete: if false;
+    }
+
+    match /sightings/{sightingId} {
+      allow list: if resource.data.moderationStatus == 'approved'
+        || (isVerifiedUser() && resource.data.reporterId == request.auth.uid)
+        || isAdmin();
+
+      allow get: if isValidId(sightingId) && (
+        resource.data.moderationStatus == 'approved'
+        || (isVerifiedUser() && resource.data.reporterId == request.auth.uid)
+        || isAdmin()
+      );
+
+      allow create: if isVerifiedUser()
+        && isValidId(sightingId)
+        && isValidSighting(incoming())
+        && incoming().reporterId == request.auth.uid
+        && incoming().moderationStatus == 'pending'
+        && incoming().moderationNote == ''
+        && incoming().reviewedBy == null
+        && incoming().reviewedAt == null
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+
+      allow update: if isValidId(sightingId)
+        && isValidSighting(incoming())
+        && incoming().reporterId == existing().reporterId
+        && incoming().reporterName == existing().reporterName
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Reporter edits own pending sighting (cannot self-approve)
+          (
+            isVerifiedUser()
+            && existing().reporterId == request.auth.uid
+            && existing().moderationStatus == 'pending'
+            && incoming().moderationStatus == 'pending'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'animalName',
+              'scientificName',
+              'sightingDate',
+              'generalLocation',
+              'description',
+              'conservationStatus',
+              'isSensitive',
+              'locationObfuscated',
+              'publicLat',
+              'publicLng',
+              'uncertaintyRadiusKm',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Admin moderates sighting and may tighten location privacy
+          (
+            isAdmin()
+            && incoming().reviewedBy == request.auth.uid
+            && incoming().reviewedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'moderationStatus',
+              'moderationNote',
+              'reviewedBy',
+              'reviewedAt',
+              'conservationStatus',
+              'isSensitive',
+              'locationObfuscated',
+              'publicLat',
+              'publicLng',
+              'uncertaintyRadiusKm',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(sightingId) && (
+        (isVerifiedUser() && existing().reporterId == request.auth.uid && existing().moderationStatus == 'pending')
+        || isAdmin()
+      );
+
+      match /private/{docId} {
+        allow list: if false;
+
+        allow get: if isValidId(sightingId)
+          && docId == 'location'
+          && ((isVerifiedUser() && resource.data.reporterId == request.auth.uid) || isAdmin());
+
+        allow create: if isVerifiedUser()
+          && isValidId(sightingId)
+          && docId == 'location'
+          && isValidPrivateLocation(incoming())
+          && incoming().reporterId == request.auth.uid
+          && incoming().createdAt == request.time
+          && get(/databases/$(database)/documents/sightings/$(sightingId)).data.reporterId == request.auth.uid;
+
+        allow update: if false;
+
+        allow delete: if isValidId(sightingId)
+          && docId == 'location'
+          && ((isVerifiedUser() && resource.data.reporterId == request.auth.uid) || isAdmin());
+      }
+    }
+
     match /users/{userId} {
       allow list: if false;
 

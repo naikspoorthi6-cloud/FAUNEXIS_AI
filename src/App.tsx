@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
-import { AlertCircle, X } from 'lucide-react';
+import { AlertCircle, RefreshCw, X } from 'lucide-react';
 import { AppShell } from './components/AppShell';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { SplashScreen } from './components/SplashScreen';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { analyzeAnimalImage } from './lib/api';
 import {
+  ADMIN_BOOTSTRAP_EMAIL,
   auth,
   formatFirestoreUserError,
   googleProvider,
+  isFirestoreOfflineError,
   testFirestoreConnection,
 } from './lib/firebase';
 import type { PreparedImage } from './lib/imageUtils';
@@ -17,6 +20,7 @@ import {
   clearAllDetectionHistory,
   createDetectionRecord,
   ensureUserProfile,
+  getPendingGuestRecordCount,
   loadDetectionHistory,
   removeDetectionRecord,
   saveUserPreferences,
@@ -24,11 +28,14 @@ import {
   updateDetectionMeta,
 } from './lib/recordsService';
 import { deriveRecordSummary, generateSafeId } from './lib/schemaLimits';
+import { checkIsAdmin, listMySightings } from './lib/sightingsService';
+import { ConservationScreen } from './screens/ConservationScreen';
 import { HistoryScreen } from './screens/HistoryScreen';
 import { HomeScreen } from './screens/HomeScreen';
 import { LiveCameraScreen } from './screens/LiveCameraScreen';
 import { ResultsScreen } from './screens/ResultsScreen';
 import { SettingsScreen } from './screens/SettingsScreen';
+import { SightingsScreen } from './screens/SightingsScreen';
 import { UploadScreen } from './screens/UploadScreen';
 import type {
   AnalysisResponse,
@@ -37,6 +44,9 @@ import type {
   DetectionRecord,
   DetectionSource,
   LiveDetectionHint,
+  SightingDraft,
+  SightingReport,
+  SightingsTab,
   UserPreferences,
 } from './types/faunexis';
 
@@ -58,11 +68,24 @@ function FaunexisApp() {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(false);
   const [preferences, setPreferences] = useState<UserPreferences>(() => loadLocalPreferences());
 
   const [records, setRecords] = useState<DetectionRecord[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(true);
+  const [mySightings, setMySightings] = useState<SightingReport[]>([]);
+  const [loadingSightings, setLoadingSightings] = useState(false);
+  const [sightingsTab, setSightingsTab] = useState<SightingsTab>('map');
+  const [sightingDraft, setSightingDraft] = useState<SightingDraft | null>(null);
+  const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
+  const [pendingLocalCount, setPendingLocalCount] = useState(0);
+  const [syncing, setSyncing] = useState(false);
+  const [cloudOffline, setCloudOffline] = useState(false);
+  const [retryingCloud, setRetryingCloud] = useState(false);
+  const [hydrateTick, setHydrateTick] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
+  const isOnline = useOnlineStatus();
+  const wasOnlineRef = useRef(isOnline);
 
   const [pendingImage, setPendingImage] = useState<PreparedImage | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
@@ -86,15 +109,50 @@ function FaunexisApp() {
     }
   }, []);
 
-  // Verify Firestore connectivity on boot & track Firebase Auth state
+  // Verify Firestore connectivity on boot, track Firebase Auth state, and listen for Maps quota events
   useEffect(() => {
-    void testFirestoreConnection();
+    void testFirestoreConnection().then((ok) => {
+      if (!ok) setCloudOffline(true);
+    });
+    const handleQuota = () => setMapsQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', handleQuota);
     const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
       setAuthReady(true);
     });
-    return unsubscribe;
+    return () => {
+      window.removeEventListener('gmp-quota-exceeded', handleQuota);
+      unsubscribe();
+    };
   }, []);
+
+  const handleRetryCloud = useCallback(async () => {
+    setRetryingCloud(true);
+    try {
+      const reachable = await testFirestoreConnection(true);
+      if (reachable) {
+        setCloudOffline(false);
+        setNotice(null);
+        setHydrateTick((t) => t + 1);
+      } else {
+        setCloudOffline(true);
+        setNotice(
+          'Still unable to reach Cloud Firestore. Check your internet connection or disable any firewall, VPN, or extension blocking firestore.googleapis.com.',
+        );
+      }
+    } finally {
+      setRetryingCloud(false);
+    }
+  }, []);
+
+  // Automatically re-attempt cloud sync when the browser transitions back online
+  useEffect(() => {
+    const wasOnline = wasOnlineRef.current;
+    wasOnlineRef.current = isOnline;
+    if (!wasOnline && isOnline && cloudOffline) {
+      void handleRetryCloud();
+    }
+  }, [isOnline, cloudOffline, handleRetryCloud]);
 
   // Load user preferences & detection history whenever verified auth state changes
   const uid = user?.uid ?? null;
@@ -106,23 +164,68 @@ function FaunexisApp() {
 
     const hydrate = async () => {
       setLoadingHistory(true);
+      const currentUser =
+        uid && emailVerified && auth.currentUser?.uid === uid ? auth.currentUser : null;
       try {
-        const currentUser =
-          uid && emailVerified && auth.currentUser?.uid === uid ? auth.currentUser : null;
         if (currentUser) {
-          const syncedPrefs = await ensureUserProfile(currentUser);
+          const syncedPrefs = await ensureUserProfile(currentUser, true);
           if (!active) return;
           setPreferences(syncedPrefs);
-          await syncGuestRecordsToCloud(currentUser);
+          setCloudOffline(false);
+          const syncRes = await syncGuestRecordsToCloud(currentUser);
+          if (!active) return;
+          if (syncRes.failed > 0 && syncRes.lastError) {
+            setNotice(
+              `Signed in, but ${syncRes.failed} local ${syncRes.failed === 1 ? 'entry' : 'entries'} failed to sync to Firebase: ${syncRes.lastError.slice(0, 360)}`,
+            );
+          }
+          setLoadingSightings(true);
+          const [adminFlag, sightings] = await Promise.all([
+            checkIsAdmin(currentUser),
+            listMySightings(currentUser).catch(() => [] as SightingReport[]),
+          ]);
+          if (!active) return;
+          setIsAdmin(adminFlag);
+          setMySightings(sightings);
+          setLoadingSightings(false);
+        } else {
+          setIsAdmin(false);
+          setMySightings([]);
+          setLoadingSightings(false);
         }
         const loaded = await loadDetectionHistory(currentUser);
+        const remaining = await getPendingGuestRecordCount();
         if (!active) return;
         setRecords(loaded);
+        setPendingLocalCount(remaining);
       } catch (err) {
         if (!active) return;
+        if (isFirestoreOfflineError(err)) {
+          setCloudOffline(true);
+          setPreferences(loadLocalPreferences());
+          if (currentUser) {
+            const isBootstrapAdmin =
+              currentUser.email?.toLowerCase() === ADMIN_BOOTSTRAP_EMAIL.toLowerCase();
+            setIsAdmin(Boolean(isBootstrapAdmin));
+          }
+          // Fall back to local IndexedDB scans so the user keeps access to device history offline
+          try {
+            const localOnly = await loadDetectionHistory(null);
+            const remaining = await getPendingGuestRecordCount();
+            if (active) {
+              setRecords(localOnly);
+              setPendingLocalCount(remaining);
+            }
+          } catch {
+            // Keep existing in-memory records
+          }
+        }
         setNotice(formatFirestoreUserError(err));
       } finally {
-        if (active) setLoadingHistory(false);
+        if (active) {
+          setLoadingHistory(false);
+          setLoadingSightings(false);
+        }
       }
     };
 
@@ -130,7 +233,32 @@ function FaunexisApp() {
     return () => {
       active = false;
     };
-  }, [authReady, uid, emailVerified]);
+  }, [authReady, uid, emailVerified, hydrateTick]);
+
+  const handleSyncNow = async () => {
+    const currentUser = auth.currentUser;
+    if (!currentUser || !currentUser.emailVerified) return;
+    setSyncing(true);
+    setNotice(null);
+    try {
+      const res = await syncGuestRecordsToCloud(currentUser);
+      const loaded = await loadDetectionHistory(currentUser);
+      const remaining = await getPendingGuestRecordCount();
+      setCloudOffline(false);
+      setRecords(loaded);
+      setPendingLocalCount(remaining);
+      if (res.failed > 0 && res.lastError) {
+        setNotice(
+          `Synced ${res.migrated} ${res.migrated === 1 ? 'entry' : 'entries'}; ${res.failed} failed: ${res.lastError.slice(0, 360)}`,
+        );
+      }
+    } catch (err) {
+      if (isFirestoreOfflineError(err)) setCloudOffline(true);
+      setNotice(formatFirestoreUserError(err));
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   const navigate = useCallback(
     (next: AppScreen) => {
@@ -144,6 +272,15 @@ function FaunexisApp() {
     [screen],
   );
 
+  const openSightingsTab = useCallback(
+    (nextTab: SightingsTab, nextDraft?: SightingDraft) => {
+      setSightingsTab(nextTab);
+      if (nextDraft) setSightingDraft(nextDraft);
+      navigate('sightings');
+    },
+    [navigate],
+  );
+
   const handleSignIn = async () => {
     setAuthBusy(true);
     setNotice(null);
@@ -151,8 +288,17 @@ function FaunexisApp() {
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
       const code = (err as { code?: string })?.code || '';
-      if (code !== 'auth/popup-closed-by-user' && code !== 'auth/cancelled-popup-request') {
-        setNotice('Could not complete Google sign-in. Please allow popups and try again.');
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        return;
+      }
+      if (code === 'auth/unauthorized-domain') {
+        setNotice(
+          `Google sign-in is blocked on this domain (${window.location.hostname}). Add it under Firebase Console > Authentication > Settings > Authorized domains.`,
+        );
+      } else if (code === 'auth/popup-blocked') {
+        setNotice('Your browser blocked the Google sign-in popup. Allow popups for this site and try again.');
+      } else {
+        setNotice(`Could not complete Google sign-in${code ? ` (${code})` : ''}. Please try again.`);
       }
     } finally {
       setAuthBusy(false);
@@ -218,19 +364,23 @@ function FaunexisApp() {
           });
           setRecords((prev) => [saved, ...prev]);
           setActiveResult({ record: saved, isPersisted: true, analysis, image });
+          if (saved.storageScope === 'local') {
+            setPendingLocalCount((c) => c + 1);
+          }
         } catch (err) {
-          setNotice(formatFirestoreUserError(err));
-          const nowMs = Date.now();
-          const draft: DetectionRecord = {
-            id: generateSafeId('draft'),
-            ...deriveRecordSummary(analysis, source, 'local', false, false),
-            createdAtMs: nowMs,
-            updatedAtMs: nowMs,
+          setNotice(`${formatFirestoreUserError(err)} Saved locally on this device so it is not lost.`);
+          const localFallback = await createDetectionRecord({
+            user: null,
+            analysis,
+            source,
             imageDataUrl: image.dataUrl,
             thumbnailDataUrl: image.thumbnailDataUrl,
-            storageScope: 'local',
-          };
-          setActiveResult({ record: draft, isPersisted: false, analysis, image });
+            savePhotoLocally: preferences.savePhotosLocally,
+            isSaved: false,
+          });
+          setRecords((prev) => [localFallback, ...prev]);
+          setPendingLocalCount((c) => c + 1);
+          setActiveResult({ record: localFallback, isPersisted: true, analysis, image });
         }
       } else {
         const nowMs = Date.now();
@@ -359,6 +509,9 @@ function FaunexisApp() {
     try {
       await removeDetectionRecord(user && user.emailVerified ? user : null, record);
       setRecords((prev) => prev.filter((r) => r.id !== record.id));
+      if (record.storageScope === 'local') {
+        setPendingLocalCount((c) => Math.max(0, c - 1));
+      }
       if (activeResult?.record.id === record.id) {
         setActiveResult(null);
         setScreen('history');
@@ -373,6 +526,7 @@ function FaunexisApp() {
     try {
       await clearAllDetectionHistory(user && user.emailVerified ? user : null, records);
       setRecords([]);
+      setPendingLocalCount(0);
       setActiveResult(null);
       if (screen === 'results') setScreen('home');
     } catch (err) {
@@ -413,7 +567,29 @@ function FaunexisApp() {
     <>
       {showSplash && <SplashScreen onFinish={dismissSplash} />}
 
-      <AppShell activeScreen={screen} onNavigate={navigate}>
+      {mapsQuotaExceeded && (
+        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
+          <span>
+            Google Maps Platform quota reached. If you are the app owner, visit{' '}
+            <a
+              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-semibold text-amber-950 hover:text-amber-800"
+            >
+              maps developer site
+            </a>{' '}
+            for instructions to update your account.
+          </span>
+        </div>
+      )}
+
+      <AppShell
+        activeScreen={screen}
+        isAdmin={isAdmin}
+        onNavigate={navigate}
+        onOpenSightingsTab={(t) => openSightingsTab(t)}
+      >
         {notice && (
           <div
             role="alert"
@@ -423,14 +599,27 @@ function FaunexisApp() {
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
               <p>{notice}</p>
             </div>
-            <button
-              type="button"
-              onClick={() => setNotice(null)}
-              aria-label="Dismiss message"
-              className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-[#78350F]/70 hover:text-[#78350F]"
-            >
-              <X className="h-4 w-4" />
-            </button>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {cloudOffline && (
+                <button
+                  type="button"
+                  onClick={() => void handleRetryCloud()}
+                  disabled={retryingCloud}
+                  className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-[#F59E0B]/40 bg-white px-2.5 text-[11px] font-semibold text-[#78350F] transition hover:bg-[#FEF3C7] disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-3 w-3 ${retryingCloud ? 'animate-spin' : ''}`} aria-hidden="true" />
+                  {retryingCloud ? 'Retrying' : 'Retry'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setNotice(null)}
+                aria-label="Dismiss message"
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-[#78350F]/70 hover:text-[#78350F]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
           </div>
         )}
 
@@ -438,10 +627,14 @@ function FaunexisApp() {
           <HomeScreen
             records={records}
             loadingHistory={loadingHistory}
+            mySightings={mySightings}
+            loadingSightings={loadingSightings}
             user={user}
             authBusy={authBusy}
+            isAdmin={isAdmin}
             onSignIn={() => void handleSignIn()}
             onNavigate={navigate}
+            onOpenSightingsTab={(t) => openSightingsTab(t)}
             onOpenRecord={handleOpenRecord}
             onBrowseCategory={handleBrowseCategory}
           />
@@ -485,10 +678,31 @@ function FaunexisApp() {
               setAnalysisError(null);
               navigate('upload');
             }}
+            onOpenConservation={() => navigate('conservation')}
+            onReportSighting={(draft) => openSightingsTab('report', draft)}
             onToggleSave={handleToggleSaveResult}
             onSaveNotes={handleSaveNotes}
             onDelete={handleDeleteRecord}
           />
+        )}
+
+        {screen === 'sightings' && (
+          <SightingsScreen
+            user={user}
+            authBusy={authBusy}
+            isAdmin={isAdmin}
+            initialTab={sightingsTab}
+            draft={sightingDraft}
+            mySightings={mySightings}
+            loadingMine={loadingSightings}
+            onClearDraft={() => setSightingDraft(null)}
+            onSignIn={() => void handleSignIn()}
+            onMySightingsChange={setMySightings}
+          />
+        )}
+
+        {screen === 'conservation' && (
+          <ConservationScreen onOpenSightings={() => openSightingsTab('map')} />
         )}
 
         {screen === 'history' && (
@@ -511,8 +725,11 @@ function FaunexisApp() {
             authBusy={authBusy}
             preferences={preferences}
             recordCount={records.length}
+            pendingLocalCount={pendingLocalCount}
+            syncing={syncing}
             onSignIn={() => void handleSignIn()}
             onSignOut={() => void handleSignOut()}
+            onSyncNow={() => void handleSyncNow()}
             onUpdatePreferences={(next) => void handleUpdatePreferences(next)}
             onClearHistory={handleClearHistory}
             onPhotosCleared={handlePhotosCleared}

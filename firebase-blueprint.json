@@ -135,7 +135,7 @@
         },
         "animals": {
           "type": "array",
-          "description": "Bounded list (max 15) of detected animal objects stored as native Firestore maps."
+          "description": "Bounded list (max 15) of detected animal objects stored as native Firestore maps, with optional behaviour, generalThreats, and protectionNotes inside additionalInfo."
         },
         "isSaved": {
           "type": "boolean",
@@ -173,6 +173,155 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Server/console-managed marker document granting moderator permissions for wildlife sighting review.",
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": ["admin"]
+        }
+      },
+      "required": ["role"]
+    },
+    "SightingReport": {
+      "title": "SightingReport",
+      "description": "Community wildlife sighting report. Only approved sightings are publicly readable. Sensitive species and habitats store obfuscated approximate coordinates only.",
+      "type": "object",
+      "properties": {
+        "reporterId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "reporterName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "animalName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "scientificName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "sightingDate": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "generalLocation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 800
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 600,
+          "description": "Optional HTTPS URL from Firebase Storage; never a base64 blob."
+        },
+        "hasLocalPhoto": {
+          "type": "boolean"
+        },
+        "conservationStatus": {
+          "type": "string",
+          "enum": ["EX", "EW", "CR", "EN", "VU", "NT", "LC", "DD", "NE", "UNAVAILABLE"]
+        },
+        "isSensitive": {
+          "type": "boolean"
+        },
+        "locationObfuscated": {
+          "type": "boolean"
+        },
+        "publicLat": {
+          "type": "number"
+        },
+        "publicLng": {
+          "type": "number"
+        },
+        "uncertaintyRadiusKm": {
+          "type": "number"
+        },
+        "moderationStatus": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"]
+        },
+        "moderationNote": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "reviewedBy": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "reviewedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "reporterId",
+        "reporterName",
+        "animalName",
+        "scientificName",
+        "sightingDate",
+        "generalLocation",
+        "description",
+        "photoUrl",
+        "hasLocalPhoto",
+        "conservationStatus",
+        "isSensitive",
+        "locationObfuscated",
+        "publicLat",
+        "publicLng",
+        "uncertaintyRadiusKm",
+        "moderationStatus",
+        "moderationNote",
+        "reviewedBy",
+        "reviewedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SightingPrivateLocation": {
+      "title": "SightingPrivateLocation",
+      "description": "Isolated exact coordinates for a sensitive wildlife sighting, readable strictly by the reporter and verified administrators.",
+      "type": "object",
+      "properties": {
+        "reporterId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "exactLat": {
+          "type": "number"
+        },
+        "exactLng": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["reporterId", "exactLat", "exactLng", "createdAt"]
     }
   },
   "firestore": {
@@ -187,6 +336,24 @@
         "$ref": "#/entities/DetectionRecord"
       },
       "description": "Owner-private animal detection history and saved field entries."
+    },
+    "/admins/{adminId}": {
+      "schema": {
+        "$ref": "#/entities/AdminUser"
+      },
+      "description": "Console-managed administrator allowlist for sighting moderation."
+    },
+    "/sightings/{sightingId}": {
+      "schema": {
+        "$ref": "#/entities/SightingReport"
+      },
+      "description": "Community wildlife sightings. Approved entries are public-readable with obfuscated coordinates for sensitive species; pending and rejected entries are restricted to reporter and admins."
+    },
+    "/sightings/{sightingId}/private/{docId}": {
+      "schema": {
+        "$ref": "#/entities/SightingPrivateLocation"
+      },
+      "description": "Owner/admin-only isolated exact coordinates for sensitive sightings (docId = 'location')."
     }
   }
 }

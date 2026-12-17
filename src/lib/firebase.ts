@@ -1,17 +1,67 @@
-import { initializeApp } from 'firebase/app';
+import { getApp, getApps, initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import {
+  doc,
+  enableNetwork,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+  memoryLocalCache,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  type Firestore,
+  type FirestoreSettings,
+} from 'firebase/firestore';
+import { getStorage } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
 
-const app = initializeApp(firebaseConfig);
+const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+function createFirestoreInstance(): Firestore {
+  const isBrowser = typeof window !== 'undefined' && typeof document !== 'undefined';
+  if (isBrowser) {
+    // Force HTTP long-polling with a 20s timeout so buffering proxies, firewalls,
+    // VPNs, and preview iframes do not drop the initial streaming WebChannel.
+    const transportSettings: FirestoreSettings = {
+      experimentalForceLongPolling: true,
+      experimentalLongPollingOptions: { timeoutSeconds: 20 },
+    };
+    try {
+      return initializeFirestore(
+        app,
+        {
+          ...transportSettings,
+          localCache: persistentLocalCache({
+            tabManager: persistentMultipleTabManager(),
+          }),
+        },
+        firebaseConfig.firestoreDatabaseId,
+      );
+    } catch {
+      // Fall back to memory cache if persistent cache or prior init throws
+    }
+    try {
+      return initializeFirestore(
+        app,
+        { ...transportSettings, localCache: memoryLocalCache() },
+        firebaseConfig.firestoreDatabaseId,
+      );
+    } catch {
+      // Fall back to already-initialized instance
+    }
+  }
+  return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+}
+
+export const db = createFirestoreInstance();
 export const auth = getAuth(app);
+export const storage = getStorage(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
 export const FIRESTORE_DATABASE_ID = firebaseConfig.firestoreDatabaseId;
+export const ADMIN_BOOTSTRAP_EMAIL = 'naikspoorthi6@gmail.com';
 
 export enum OperationType {
   CREATE = 'create',
@@ -39,6 +89,25 @@ export interface FirestoreErrorInfo {
   };
 }
 
+export function isFirestoreOfflineError(error: unknown): boolean {
+  const code =
+    error && typeof error === 'object' && 'code' in error
+      ? String((error as { code?: unknown }).code ?? '').toLowerCase()
+      : '';
+  if (code === 'unavailable' || code === 'auth/network-request-failed') {
+    return true;
+  }
+  const raw = error instanceof Error ? error.message : String(error ?? '');
+  const lower = raw.toLowerCase();
+  return (
+    lower.includes('client is offline') ||
+    lower.includes('could not reach cloud firestore') ||
+    lower.includes('network-request-failed') ||
+    lower.includes('code=unavailable') ||
+    lower.includes("backend didn't respond")
+  );
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
@@ -61,16 +130,27 @@ export function handleFirestoreError(
         })) ?? [],
     },
   };
-  console.error('Firestore Error:', JSON.stringify(errInfo));
+  if (isFirestoreOfflineError(error)) {
+    console.warn('Firestore offline:', JSON.stringify(errInfo));
+  } else {
+    console.error('Firestore Error:', JSON.stringify(errInfo));
+  }
   throw new Error(JSON.stringify(errInfo));
 }
 
 export function formatFirestoreUserError(error: unknown): string {
+  if (isFirestoreOfflineError(error)) {
+    return 'Could not reach Cloud Firestore right now. You may be offline, or a firewall, VPN, or browser extension may be blocking firestore.googleapis.com. Your local scans stay saved on this device until reconnected.';
+  }
   const raw = error instanceof Error ? error.message : String(error);
   let text = raw;
+  let detail = '';
   try {
-    const parsed = JSON.parse(raw) as { error?: string };
+    const parsed = JSON.parse(raw) as { error?: string; operationType?: string; path?: string | null };
     if (parsed?.error) text = parsed.error;
+    if (parsed?.operationType) {
+      detail = parsed.path ? ` (${parsed.operationType} on ${parsed.path})` : ` (${parsed.operationType})`;
+    }
   } catch {
     // Plain error message
   }
@@ -78,28 +158,40 @@ export function formatFirestoreUserError(error: unknown): string {
     return 'Cloud database daily quota was reached. Quota resets at midnight Pacific time; your local history remains available on this device.';
   }
   if (text.toLowerCase().includes('permission') || text.includes('insufficient')) {
-    return 'Permission denied while accessing cloud history. Please sign out and sign back in with your verified Google account.';
+    return `Permission denied while accessing cloud history${detail}. Please sign out and sign back in with your verified Google account.`;
   }
-  if (text.toLowerCase().includes('offline')) {
-    return 'You appear to be offline. Changes will be saved once connectivity returns.';
-  }
-  return 'Could not sync with cloud storage. Please check your connection and try again.';
+  return `Could not sync with cloud storage${detail}. ${text.slice(0, 140)}`;
 }
 
 let connectionChecked = false;
+let connectionOnline = false;
 
-export async function testFirestoreConnection(): Promise<boolean> {
-  if (connectionChecked) return true;
+export async function testFirestoreConnection(forceRetry = false): Promise<boolean> {
+  if (connectionChecked && connectionOnline && !forceRetry) return true;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    connectionChecked = false;
+    connectionOnline = false;
+    return false;
+  }
   connectionChecked = true;
   try {
+    if (forceRetry) {
+      await enableNetwork(db);
+    }
     await getDocFromServer(doc(db, 'test', 'connection'));
+    connectionOnline = true;
     return true;
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Firestore connectivity check failed: client is offline.');
+    if (isFirestoreOfflineError(error)) {
+      connectionChecked = false;
+      connectionOnline = false;
+      console.warn(
+        'Firestore connectivity check could not reach the backend. Using local storage until reconnected.',
+      );
       return false;
     }
     // Permission denial on probe doc confirms reachable server with active default-deny rules
+    connectionOnline = true;
     return true;
   }
 }

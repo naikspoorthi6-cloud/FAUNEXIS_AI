@@ -1,675 +1,171 @@
-# 🐾 FAUNEXIS AI
-### See Nature. Recognize Intelligence.
+# FAUNEXIS AI
 
-**An AI-Powered Animal Detection, Recognition and Classification System**
+*See Nature. Recognize Intelligence.*
 
-<p align="center">
-  <a href="https://faunexis-ai.ai.studio/">
-    <img src="https://img.shields.io/badge/Live%20Application-Visit%20Now-16A085?style=for-the-badge" alt="Live Application">
-  </a>
-  <a href="https://github.com/naikspoorthi6-cloud/FAUNEXIS_AI">
-    <img src="https://img.shields.io/badge/GitHub-Repository-181717?style=for-the-badge&logo=github" alt="GitHub Repository">
-  </a>
-</p>
+FAUNEXIS AI is a responsive Progressive Web App (PWA) for real-time wildlife detection, photo-based species identification, verified conservation lookups, community wildlife sighting reports, and conservation education.
 
----
+## Features
 
-## 🌿 About the Project
+### Core Recognition (Existing, Preserved)
+- **Live Camera Detection**: On-device TensorFlow.js (`coco-ssd`) animal detection with bounding-box tracking (`src/lib/tracker.ts`) directly in the browser.
+- **Image Recognition**: Upload or capture a photo to identify animals via the server-side Gemini endpoint (`/api/analyze-image`), returning common and scientific names, confidence score, habitat, geographic distribution, diet, behaviour, and interesting facts.
+- **History & Bookmarks**: Save, inspect, and manage past identification records locally (IndexedDB) and synced to Firebase Firestore when signed in.
+- **Installable PWA**: Offline detection banner, web app manifest, service worker, and install prompt.
 
-**FAUNEXIS AI** is an AI-powered, mobile-first Progressive Web Application (PWA) designed to detect, identify and classify animals using computer vision and artificial intelligence.
+### Wildlife Conservation & Community Upgrades
+- **Verified Endangered Species Information**: Automatic lookup via `/api/conservation` combining optional direct IUCN Red List API v4 with free public GBIF, iNaturalist, and Wikipedia sources. Conservation categories are never invented by the AI—species without verified records are explicitly labeled `Data Unavailable`. Includes habitat, distribution, diet, behaviour, major threats, and protection guidance.
+- **Enhanced Identification Results**: Updated results view displaying species behaviour, verified conservation status (`ConservationCard`), protection notes, and a one-tap **Report sighting** action that pre-fills the sighting form.
+- **Wildlife Sighting Reports & Moderation**:
+  - Signed-in users with verified email can upload a sighting photo, enter the animal's common (and optional scientific) name, run a live IUCN status check, choose the sighting date, pick a general location (search, map click, or opt-in GPS), add optional notes, and flag sensitive habitats.
+  - Users can view their submitted reports with live moderation status (`Pending review`, `Approved`, `Rejected`) and edit or withdraw their own pending submissions.
+  - Administrators get a dedicated **Moderation** tab to approve, reject, add reviewer notes, upgrade location privacy, or delete reports. Unapproved sightings are never shown as confirmed community records.
+- **Interactive Wildlife Sighting Map (Google Maps)**:
+  - Displays **approved** community sightings only using `@vis.gl/react-google-maps` (`AdvancedMarker`, `Pin`, and `Circle`).
+  - Filter by animal species/region, date range, and protected-zone toggle, with a detail panel showing photos, dates, verified status, and notes.
+  - **Sensitive Location Protection**: Sightings of `EW`, `CR`, `EN`, `VU`, or `NT` species (or user-flagged sensitive habitats) automatically replace the exact pinpoint marker with a shaded approximate 15 km zone. Exact coordinates are obfuscated before writing to the public document and isolated in a restricted subcollection (`/sightings/{id}/private/location`) readable only by the reporter and verified admins.
+- **Wildlife Conservation Hub**: Dedicated educational section with a live IUCN species lookup tool, IUCN Red List category guide, conservation guidelines, habitat protection, responsible wildlife photography practices, major threats to wildlife, and links to recognized conservation organizations (IUCN, WWF, WCS, BirdLife International, Conservation International, CITES, and GBIF).
+- **User Dashboard**: Expanded home screen showing Quick Actions (Live Detection, Image Recognition, Sightings, Conservation), real account metrics (total scans, animals spotted, saved entries, sighting reports), tabbed views (`Recent history`, `Saved`, `My sightings`), previously identified species, biological category shortcuts, cloud sync status, and a direct admin moderation link.
 
-The application combines real-time, on-device animal detection with cloud-based image analysis to recognize animals, identify their visible physical characteristics, determine their biological classification and provide detailed information.
+## Tech Stack
 
-Users can identify animals in their surroundings through a live camera or upload photographs for detailed AI-powered analysis.
+- **Frontend**: React 19, TypeScript, Vite 8, Tailwind CSS v4, Lucide React
+- **AI / Vision**: `@tensorflow/tfjs` + `@tensorflow-models/coco-ssd` (client-side live detection), `@google/genai` (server-side photo identification)
+- **Maps & Geocoding**: `@vis.gl/react-google-maps` (Maps JavaScript API) and Google Geocoding API v4 (proxied server-side)
+- **Backend**: Express 4 (`server.ts`, serving Vite middleware in dev and `dist/` in production)
+- **Database, Auth & Storage**: Firebase Authentication, Cloud Firestore, Firebase Storage (with IndexedDB fallback)
 
-FAUNEXIS AI also verifies whether an animal is present in a camera frame or uploaded photograph, distinguishing actual animals from ordinary objects and animal-like images.
-
-The application provides an installable experience, allowing users to install it directly on desktop and mobile devices through supported browsers without downloading it from the Google Play Store.
-
-## 🔗 Project Links
-
-| Resource | Link |
-|---|---|
-| Live Application | https://faunexis-ai.ai.studio/ |
-| GitHub Repository | https://github.com/naikspoorthi6-cloud/FAUNEXIS_AI |
-| Hosting Platform | Google AI Studio |
-
----
-
-# ✨ Key Features
-
-## 1. Real-Time Animal Detection
-
-Identify animals in your surroundings using the device camera.
-
-- Continuous live camera scanning.
-- On-device object detection using TensorFlow.js and COCO-SSD.
-- Automatic animal presence and absence verification.
-- Bounding boxes around detected animals.
-- Animal identification labels.
-- Confidence score display.
-- Multiple animal detection.
-- Individual animal tracking.
-- Front and rear camera switching.
-- Flash/torch control where supported.
-- Pause and resume scanning.
-- Capture camera frames for detailed AI analysis.
-
-**Currently supported on-device animal classes:**
-
-1. Bird
-2. Cat
-3. Dog
-4. Horse
-5. Sheep
-6. Cow
-7. Elephant
-8. Bear
-9. Zebra
-10. Giraffe
-
-## 2. AI-Powered Image Recognition
-
-Upload an image from your gallery or capture a photograph using the camera.
-
-Google Gemini Vision analyzes the photograph and provides detailed animal identification.
-
-The analysis includes:
-
-**Animal Identification**
-- Common animal name.
-- Scientific name.
-- Species.
-- Breed or subspecies, when reliably identifiable.
-
-**Physical Characteristics**
-- Primary color.
-- Secondary colors.
-- Visible patterns and markings.
-- Approximate physical appearance.
-
-**Biological Classification**
-- Mammals.
-- Birds.
-- Reptiles.
-- Amphibians.
-- Fish.
-- Invertebrates.
-
-**Additional Information**
-- Natural habitat.
-- Geographic distribution.
-- Diet.
-- General characteristics.
-- Interesting facts.
-
-The application also displays identification confidence and explanatory information.
-
-## 3. Animal Presence and Absence Detection
-
-FAUNEXIS AI distinguishes between five image-analysis outcomes:
-
-| Status | Description |
-|---|---|
-| Identified | An animal has been successfully identified. |
-| Multiple Identified | Multiple animals have been identified. |
-| Uncertain | An animal is detected, but its identity is uncertain. |
-| No Animal | No animal is found in the image. |
-| Poor Quality | Image quality is insufficient for reliable identification. |
-
-The system is designed to reject humans, statues, plush toys, drawings, cartoons, vehicles, plants, furniture, food and empty landscapes as animal detections.
-
-It avoids inventing animal identities when the available visual information is insufficient.
-
-## 4. Multiple Animal Recognition
-
-Identify multiple animals within a single photograph or camera frame.
-
-- Separate bounding boxes for individual animals.
-- Individual identification labels.
-- Separate confidence scores.
-- Individual animal information.
-- Animal selection through result tabs.
-- Multi-animal tracking in live detection.
-
-Uploaded-image analysis supports up to 15 identified animals per photograph.
-
-## 5. Animal Information Dashboard
-
-Every identified animal has a dedicated results section containing:
-
-- Animal photograph.
-- Common and scientific names.
-- Species and breed information.
-- Biological category.
-- Primary and secondary colors.
-- Physical characteristics.
-- Habitat.
-- Geographic distribution.
-- Diet.
-- Interesting facts.
-- Identification confidence.
-
-Users can also add personal field notes and bookmark identification results.
-
-## 6. Detection History
-
-Maintain and manage previously identified animals.
-
-- View previous detection records.
-- Search records using keywords.
-- Filter by biological category.
-- View saved/bookmarked animals.
-- Add personal notes.
-- Delete individual records.
-- Clear complete detection history.
-- Access guest-mode detection history.
-
-## 7. Installable Application (PWA)
-
-FAUNEXIS AI is developed as a Progressive Web Application, providing an application-like experience without requiring installation through an application store.
-
-Users can install FAUNEXIS AI directly through supported web browsers.
-
-**Desktop Installation:**
-- Install through Google Chrome.
-- Add FAUNEXIS AI to the Windows Start Menu.
-- Create a desktop shortcut.
-- Launch the application in a standalone window.
-- Access it without opening a regular browser tab.
-
-**Mobile Installation:**
-- Install through supported mobile browsers.
-- Add the application to the device's home screen.
-- Launch it using its application icon.
-- Experience a standalone mobile interface.
-
-**Additional PWA Features:**
-- Custom application branding and icons.
-- Web App Manifest.
-- Standalone display mode.
-- Responsive mobile interface.
-- Service Worker integration.
-- Offline application-shell caching.
-- Cached fonts and downloaded AI model resources.
-
-**No Google Play Store or Microsoft Store download is required.**
-
----
-
-# 🧠 AI Architecture
-
-FAUNEXIS AI uses a hybrid AI architecture that combines on-device computer vision and cloud-based Vision AI.
-
-The application has two primary AI processing pipelines.
-
-## A. Real-Time Animal Detection
-
-Real-time animal detection is performed directly inside the browser using TensorFlow.js and the COCO-SSD object detection model.
-
-### Processing Workflow
+## Project Structure
 
 ```text
-       Mobile Camera
-             |
-             v
-       Frame Processing
-             |
-             v
-         TensorFlow.js
-             |
-             v
-         COCO-SSD Model
-             |
-             v
-       Animal-Only Filter
-             |
-             v
-       Multi-Animal Tracker
-             |
-             v
-      Bounding Box Overlay
-             |
-             v
-       Detection Results
+.
+├── server.ts                       # Express API (/api/health, /api/analyze-image, /api/conservation, /api/geocode)
+├── firebase-applet-config.json     # Firebase client configuration
+├── firebase-blueprint.json         # Firestore entity schemas
+├── firestore.rules                 # Firestore security rules (owner/admin/privacy enforcement)
+├── firestore.rules.test.ts         # Automated security rule verification script
+├── security_spec.md                # Security invariants and adversarial test cases
+├── .env.example                    # Environment variable template
+├── public/                         # Static assets, manifest, service worker
+└── src/
+    ├── App.tsx                     # Root application state and navigation
+    ├── main.tsx                    # Entry point and Google Maps auth/quota listener
+    ├── index.css                   # Tailwind v4 imports and theme tokens
+    ├── types/faunexis.ts           # Shared TypeScript interfaces and types
+    ├── components/
+    │   ├── AnnotatedPhoto.tsx      # Detection bounding-box overlay
+    │   ├── AppShell.tsx            # Responsive desktop top bar, footer, and mobile bottom nav
+    │   ├── ConfirmDialog.tsx       # Accessible confirmation modal
+    │   ├── ConservationCard.tsx    # Verified IUCN status, threats, and protection panel
+    │   ├── ErrorBoundary.tsx       # React error boundary
+    │   ├── FaunexisLogo.tsx        # Brand mark
+    │   ├── PWAInstallButton.tsx    # PWA install trigger
+    │   ├── SightingsMap.tsx        # Interactive Google Maps sightings view & location picker
+    │   └── SplashScreen.tsx        # Launch screen
+    ├── hooks/
+    │   ├── useOnlineStatus.ts      # Online/offline connectivity hook
+    │   └── usePWAInstall.ts        # beforeinstallprompt hook
+    ├── lib/
+    │   ├── animalDetector.ts       # TensorFlow.js coco-ssd loader and inference
+    │   ├── api.ts                  # Client helpers for /api/* routes
+    │   ├── conservationGuides.ts   # Static educational conservation content & org links
+    │   ├── firebase.ts             # Firebase Auth, Firestore, Storage initialization
+    │   ├── formatters.ts           # Date, conservation tone, and moderation label formatters
+    │   ├── imageUtils.ts           # Client image resizing/compression helpers
+    │   ├── localStore.ts           # IndexedDB offline/local storage
+    │   ├── recordsService.ts       # Firestore detection record CRUD
+    │   ├── schemaLimits.ts         # Validation bounds, URL safety, coordinate obfuscation
+    │   ├── sightingsService.ts     # Sighting report submission, upload, queries, moderation
+    │   └── tracker.ts              # Multi-frame bounding-box tracker
+    └── screens/
+        ├── ConservationScreen.tsx  # Educational conservation hub & live IUCN lookup
+        ├── HistoryScreen.tsx       # Full detection history and bookmarks
+        ├── HomeScreen.tsx          # User dashboard
+        ├── LiveCameraScreen.tsx    # Real-time camera detection
+        ├── ResultsScreen.tsx       # Identification result + conservation card
+        ├── SettingsScreen.tsx      # Account, sync, and app preferences
+        ├── SightingsScreen.tsx     # Community map, report form, my reports, admin moderation
+        └── UploadScreen.tsx        # Photo upload & capture for AI identification
 ```
 
-**Technical Implementation:**
-- TensorFlow.js for browser-based machine learning.
-- COCO-SSD for object detection.
-- WebGL acceleration with CPU fallback.
-- Animal-only class filtering.
-- Intersection-over-Union (IoU) tracking.
-- Exponential Moving Average (EMA) bounding-box smoothing.
+## Environment Variables
 
-The live detection system uses a three-state status indicator:
+Copy `.env.example` or configure secrets in your hosting environment:
 
-| Indicator | Meaning |
-|---|---|
-| 🟢 Green | Animal Detected |
-| 🟡 Amber | Identification Uncertain |
-| ⚪ Grey | No Animal Detected |
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | Yes | Server-side Gemini image identification (`/api/analyze-image`). |
+| `APP_URL` | Yes | Public application URL used for self-referential links/callbacks. |
+| `VITE_GOOGLE_MAPS_API_KEY` | Yes | Interactive Google Maps rendering and server-side Geocoding API v4 (`/api/geocode`). |
+| `IUCN_API_TOKEN` | No | Optional server-side token for direct IUCN Red List API v4 lookups. When omitted, free public GBIF and iNaturalist APIs are queried automatically. |
 
-The default detection confidence threshold is 60%.
+Keep all API keys in environment variables/secrets and never commit real credentials to source control. Restrict your Google Maps API key to your allowed HTTP referrers and required APIs (Maps JavaScript API and Geocoding API).
 
-Camera frames are processed locally without continuously uploading video to cloud services.
-
-## B. Uploaded Image Recognition
-
-Detailed photograph analysis is performed through Google Gemini Vision using a server-side Express backend.
-
-### Processing Workflow
-
-```text
-       Image Upload
-             |
-             v
-      Image Validation
-             |
-             v
-      Client Resizing
-             |
-             v
-      Express Backend
-             |
-             v
-      Google Gemini Vision
-             |
-             v
-      Animal Identification
-             |
-             v
-    Physical Characteristics
-             |
-             v
-    Biological Classification
-             |
-             v
-       Sanitized Results
-```
-
-**Technical Implementation:**
-- Google Gemini Vision for detailed image understanding.
-- Server-side API integration.
-- Image validation and preprocessing.
-- Animal identification.
-- Color and pattern analysis.
-- Biological classification.
-- Bounding-box generation.
-- Structured response sanitization.
-
-The vision service uses `store: false` for image analysis requests.
-
-The backend also supports automatic model failover when the configured primary model encounters temporary high-demand or timeout errors.
-
----
-
-# 🛠️ Technology Stack
-
-| Category | Technology |
-|---|---|
-| Frontend | React 19 |
-| Programming Language | TypeScript |
-| Styling | Tailwind CSS v4 |
-| Build Tool | Vite 8 |
-| Icons | Lucide React |
-| Real-Time AI | TensorFlow.js |
-| Object Detection | COCO-SSD |
-| Image Analysis | Google Gemini Vision |
-| AI SDK | Google GenAI |
-| Backend | Node.js |
-| Backend Framework | Express.js 4 |
-| Authentication | Firebase Authentication |
-| Cloud Database | Firebase Cloud Firestore |
-| Local Database | IndexedDB |
-| Offline Support | Service Workers |
-| Application Format | Progressive Web Application |
-
----
-
-# 🗄️ Database Management and Storage
-
-FAUNEXIS AI uses a hybrid storage architecture combining **Firebase Cloud Firestore, Firebase Authentication and IndexedDB**.
-
-This approach separates cloud-based structured records from locally stored photographs.
-
-## 1. Firebase Authentication
-
-Firebase Authentication provides Google Sign-In functionality.
-
-It manages user authentication and provides user-specific access to cloud-stored records.
-
-Features:
-- Google account authentication.
-- User sign-in and sign-out.
-- Authenticated user identification.
-- User-specific data access.
-
-## 2. Firebase Cloud Firestore
-
-Cloud Firestore is used for storing structured application data.
-
-It stores:
-- User profiles.
-- Animal detection records.
-- Identification information.
-- Saved/bookmarked records.
-- Personal notes.
-- Detection history metadata.
-
-### Database Structure
-
-```text
-Firestore
-    |
-    └── users/
-          |
-          └── {userId}/
-                |
-                └── detections/
-                      |
-                      └── {detectionId}
-```
-
-Each user's records are organized under their individual user ID.
-
-Firestore Security Rules enforce user-specific database access and validate stored information.
-
-## 3. IndexedDB
-
-IndexedDB provides local browser-based storage.
-
-It stores:
-- Compressed full-size photographs.
-- Image thumbnails.
-- Guest-mode detection history.
-- Locally available image records.
-
-The application uses a dedicated IndexedDB database named:
-
-`faunexis_local_v1`
-
-Full photographs are stored locally instead of being directly stored in Firestore.
-
-## 4. Data Synchronization
-
-FAUNEXIS AI supports guest-mode usage and authenticated data synchronization.
-
-When a guest signs in using Google authentication, locally stored detection history can be migrated to Firestore.
-
-Structured detection records synchronize across authenticated devices.
-
-However, full photographs remain on the original device and are not automatically synchronized across devices.
-
-### Database Architecture
-
-```text
-                  FAUNEXIS AI
-                       |
-             ---------------------
-             |                   |
-             v                   v
-       Firebase Cloud         IndexedDB
-         Firestore             Local DB
-             |                   |
-             v                   v
-       User Profiles          Full Photos
-       Detection Records      Thumbnails
-       Saved Records          Guest History
-       Personal Notes
-             |
-             v
-       User-Specific
-       Cloud Synchronization
-```
-
----
-
-# 🔐 Security and Privacy
-
-FAUNEXIS AI incorporates multiple security-conscious design practices.
-
-### Database Security
-- Firebase Authentication.
-- Owner-scoped Firestore Security Rules.
-- Default-deny access for unmatched database paths.
-- User-specific data isolation.
-- Strict field and data validation.
-- Restricted database modifications.
-
-### API Security
-- Server-side Gemini API key management.
-- Environment-based secret configuration.
-- Image MIME-type validation.
-- Image size restrictions.
-- Per-IP API rate limiting.
-- Backend request validation.
-
-### Image Privacy
-- Local photograph storage through IndexedDB.
-- Compressed image storage.
-- No continuous cloud uploading of live camera footage.
-- No base64 photographs stored in Firestore documents.
-- Vision requests configured with `store: false`.
-
-**Security Note:** The application includes static security checks and rule assertions. Independent Firebase Emulator testing and security review are recommended before broad public deployment. Firebase App Check and usage monitoring are additional recommended protections.
-
----
-
-# 🏗️ Project Structure
-
-```text
-FAUNEXIS_AI/
-│
-├── public/
-│   ├── manifest.webmanifest
-│   ├── sw.js
-│   ├── icon.svg
-│   ├── apple-touch-icon.png
-│   ├── pwa-192x192.png
-│   ├── pwa-512x512.png
-│   └── pwa-maskable-512x512.png
-│
-├── src/
-│   ├── assets/
-│   │   └── images/
-│   │
-│   ├── components/
-│   │   ├── AppShell.tsx
-│   │   ├── SplashScreen.tsx
-│   │   ├── FaunexisLogo.tsx
-│   │   ├── AnnotatedPhoto.tsx
-│   │   ├── ConfirmDialog.tsx
-│   │   ├── ErrorBoundary.tsx
-│   │   └── PWAInstallButton.tsx
-│   │
-│   ├── hooks/
-│   │   ├── useOnlineStatus.ts
-│   │   └── usePWAInstall.ts
-│   │
-│   ├── lib/
-│   │   ├── animalDetector.ts
-│   │   ├── tracker.ts
-│   │   ├── imageUtils.ts
-│   │   ├── api.ts
-│   │   ├── schemaLimits.ts
-│   │   ├── firebase.ts
-│   │   ├── localStore.ts
-│   │   ├── recordsService.ts
-│   │   └── formatters.ts
-│   │
-│   ├── screens/
-│   │   ├── HomeScreen.tsx
-│   │   ├── LiveCameraScreen.tsx
-│   │   ├── UploadScreen.tsx
-│   │   ├── ResultsScreen.tsx
-│   │   ├── HistoryScreen.tsx
-│   │   └── SettingsScreen.tsx
-│   │
-│   ├── types/
-│   │   └── faunexis.ts
-│   │
-│   ├── App.tsx
-│   ├── main.tsx
-│   └── index.css
-│
-├── server.ts
-├── index.html
-├── package.json
-├── tsconfig.json
-├── vite.config.ts
-├── metadata.json
-├── .env.example
-├── eslint.config.mjs
-├── firebase-applet-config.json
-├── firebase-blueprint.json
-├── firestore.rules
-├── security_spec.md
-├── firestore.rules.test.ts
-└── README.md
-```
-
----
-
-# ⚙️ Installation and Setup
-
-## Prerequisites
-
-Make sure the following are installed:
-
-- Node.js
-- npm
-- Git
-
-## Step 1: Clone the Repository
+## Scripts
 
 ```bash
-git clone https://github.com/naikspoorthi6-cloud/FAUNEXIS_AI.git
+npm run dev       # Start Express + Vite dev server on port 3000
+npm run build     # Build production frontend bundle to dist/
+npm run start     # Serve built app via Express on port 3000
+npm run lint      # Run TypeScript type checking (tsc --noEmit)
 ```
 
-## Step 2: Navigate to the Project
+Security rule checks:
 
 ```bash
-cd FAUNEXIS_AI
+npx eslint firestore.rules
+npx tsx firestore.rules.test.ts
 ```
 
-## Step 3: Install Dependencies
+## Firebase Setup & Admin Access
 
-```bash
-npm install
+- **Project ID**: `confident-monolith-9f6vf`
+- **Firestore Database ID**: `ai-studio-f82c419d-8328-49c5-8b8e-f1f5c3477a95` (named database configured in `firebase-applet-config.json`)
+- **Admin Moderation**:
+  - The bootstrapped admin account (`naikspoorthi6@gmail.com`, with verified email) automatically has access to the **Moderation** tab.
+  - To grant admin access to additional users, create a document at `/admins/{userUid}` in Firestore via the Firebase Console or Admin SDK (client writes to `/admins` are blocked by `firestore.rules`).
+
+### Optional: Firebase Storage Rules for Shared Sighting Photos
+
+Sighting photos are compressed client-side and uploaded to `sightings/{sightingId}.jpg` in Firebase Storage. If Firebase Storage is not enabled or denies uploads, FAUNEXIS AI falls back gracefully to storing the photo locally in the uploader's browser (IndexedDB) and alerts the uploader that other users will not see the image until Storage is configured.
+
+To enable cross-user sighting photos, add rules similar to the following in **Firebase Console → Storage → Rules** (review before production):
+
+```javascript
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /sightings/{fileName} {
+      allow read: if true;
+      allow write: if request.auth != null
+                   && request.auth.token.email_verified == true
+                   && fileName.matches('^[a-zA-Z0-9_-]{8,64}\\.jpg$')
+                   && request.resource.size < 2 * 1024 * 1024
+                   && request.resource.contentType == 'image/jpeg';
+    }
+  }
+}
 ```
 
-## Step 4: Configure Environment Variables
+## API Endpoints
 
-Create a `.env` file in the root directory.
+- `GET /api/health` — Returns service availability and boolean flags (`geminiConfigured`, `mapsConfigured`, `iucnTokenConfigured`).
+- `POST /api/analyze-image` — Validates base64 payload, MIME type, size, and JPEG/PNG/WebP magic bytes before calling Gemini.
+- `GET /api/conservation?scientificName=...&commonName=...` — Rate-limited, cached lookup against allowlisted conservation APIs (optional IUCN v4, GBIF, iNaturalist, Wikipedia) with redirect-host validation.
+- `GET /api/geocode?q=...` — Rate-limited, 1-hour cached lookup proxying Google Geocoding API v4 with `X-Goog-FieldMask` and attribution headers.
 
-Add the required environment variables:
+## Security & Privacy Highlights
 
-```env
-GEMINI_API_KEY=your_gemini_api_key
-APP_URL=http://localhost:3000
-```
+- **Server-side secrets**: Gemini, IUCN, and geocoding proxy calls execute on the Express server; keys are never hardcoded in source.
+- **Image validation**: `/api/analyze-image` verifies file signature bytes (JPEG/PNG/WebP) in addition to MIME type and size limits; sighting photos are re-encoded and capped client-side.
+- **Strict Firestore rules**:
+  - Detection records are strictly private to their owner.
+  - Sightings can only be created with `moderationStatus == 'pending'` by verified signed-in users.
+  - Public queries only return `approved` sightings; owners can view and edit/delete only their own `pending` reports.
+  - Only verified admins can approve, reject, or delete arbitrary sightings.
+  - Sensitive statuses (`EW`, `CR`, `EN`, `VU`, `NT`) are enforced at the database layer to require `isSensitive == true`, `locationObfuscated == true`, and `uncertaintyRadiusKm >= 10`.
+  - Exact coordinates for sensitive sightings live in `/sightings/{id}/private/location`, readable solely by the reporter and verified admins.
+- **URL & input sanitization**: All external links are validated against `https://` allowlists; React renders all user-supplied text safely without raw HTML injection.
 
-Obtain your Gemini API key through Google AI Studio.
+## Google Maps Platform Attribution
 
-Keep your actual API credentials private. Never commit your `.env` file to GitHub.
-
-## Step 5: Start the Development Server
-
-```bash
-npm run dev
-```
-
-Open the local development URL displayed in your terminal.
-
-## Step 6: Build for Production
-
-```bash
-npm run build
-```
-
----
-
-# 📱 Application Installation
-
-FAUNEXIS AI can be installed directly through supported browsers.
-
-### Desktop Installation
-
-1. Open the live application in Google Chrome.
-2. Select the Install App option.
-3. Click Install.
-4. FAUNEXIS AI will be added to the Start Menu.
-5. Enable the desktop shortcut option if desired.
-6. Open FAUNEXIS AI directly from your desktop or Start Menu.
-
-### Mobile Installation
-
-1. Open the live application using a supported mobile browser.
-2. Open the browser menu.
-3. Select Install App or Add to Home Screen.
-4. Complete the installation.
-5. Launch FAUNEXIS AI using its home-screen icon.
-
-Installation options may vary depending on the browser and device.
-
----
-
-# ⚠️ Current Limitations
-
-- Real-time on-device detection currently supports 10 COCO-SSD animal classes.
-- Detailed image recognition depends on Gemini Vision API availability.
-- Identification accuracy can be affected by blurry, distant or partially visible animals.
-- Species and breed identification may be uncertain.
-- Full photographs remain on the original device and do not automatically synchronize across devices.
-- The application is a Progressive Web App, not a compiled native Android APK.
-- Offline functionality depends on previously cached application resources and AI models.
-- Detailed cloud-based image analysis requires an internet connection.
-
----
-
-# 🔮 Future Enhancements
-
-Potential improvements for future versions include:
-
-- Expanded real-time animal detection using custom-trained YOLO models.
-- Recognition of a wider variety of wildlife species.
-- Improved low-light animal detection.
-- Enhanced recognition of partially visible animals.
-- More advanced animal tracking.
-- Expanded offline recognition capabilities.
-- Geographic wildlife information.
-- Biodiversity analysis.
-- Native Android application development.
-
----
-
-# 🎯 Project Objective
-
-The primary objective of FAUNEXIS AI is to make animal identification accessible through artificial intelligence and computer vision.
-
-By combining real-time object detection, image recognition and intelligent classification, FAUNEXIS AI provides an interactive platform for exploring animal species, understanding biological diversity and discovering information about the natural world.
-
-The project demonstrates the practical application of AI, machine learning, computer vision, cloud computing and database management in a single application.
-
----
-
-# 👩‍💻 Developer
-
-**Project Name:** FAUNEXIS AI
-
-**Tagline:** See Nature. Recognize Intelligence.
-
-**GitHub:** [naikspoorthi6-cloud/FAUNEXIS_AI](https://github.com/naikspoorthi6-cloud/FAUNEXIS_AI)
-
-**Live Application:** [faunexis-ai.ai.studio](https://faunexis-ai.ai.studio/)
-
----
-
-<p align="center">
-  <b>FAUNEXIS AI</b>
-  <br>
-  See Nature. Recognize Intelligence. 🐾
-  <br><br>
-  Made with AI, curiosity and a passion for technology.
-</p>
+Interactive maps and location search use the Google Maps Platform **Maps JavaScript API** (via `@vis.gl/react-google-maps`) and **Geocoding API (v4)**. Usage is subject to the [Google Maps Platform Terms of Service](https://cloud.google.com/maps-platform/terms) and may incur costs against the associated Google Cloud billing account.

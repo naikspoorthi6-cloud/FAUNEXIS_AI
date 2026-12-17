@@ -1,8 +1,10 @@
 import type {
+  AdditionalAnimalInfo,
   AnalysisResponse,
   AnalysisStatus,
   BiologicalCategory,
   ColorSwatch,
+  ConservationStatusCode,
   DetectionSource,
   IdentifiedAnimal,
   PrimaryCategory,
@@ -15,6 +17,7 @@ import type {
 export const SCHEMA_LIMITS = {
   idPattern: /^[a-zA-Z0-9_\-]+$/,
   hexPattern: /^#[0-9a-fA-F]{6}$/,
+  datePattern: /^\d{4}-\d{2}-\d{2}$/,
   idMaxLength: 128,
   displayNameMaxLength: 80,
   summaryMessageMaxLength: 240,
@@ -34,12 +37,201 @@ export const SCHEMA_LIMITS = {
   habitatMaxLength: 300,
   distributionMaxLength: 300,
   dietMaxLength: 300,
+  behaviourMaxLength: 400,
   generalCharMaxLength: 500,
   maxFacts: 8,
   factMaxLength: 240,
+  maxThreats: 6,
+  threatMaxLength: 180,
+  protectionNotesMaxLength: 400,
   minConfidenceThreshold: 0.3,
   maxConfidenceThreshold: 0.9,
+  sightingAnimalNameMaxLength: 100,
+  sightingLocationMaxLength: 140,
+  sightingDescriptionMaxLength: 800,
+  sightingPhotoUrlMaxLength: 600,
+  sightingModerationNoteMaxLength: 400,
+  standardUncertaintyKm: 2,
+  sensitiveUncertaintyKm: 15,
 } as const;
+
+export const CONSERVATION_STATUS_META: Record<
+  ConservationStatusCode,
+  { label: string; isThreatened: boolean; isSensitive: boolean; description: string }
+> = {
+  EX: {
+    label: 'Extinct',
+    isThreatened: false,
+    isSensitive: false,
+    description: 'No reasonable doubt that the last individual has died.',
+  },
+  EW: {
+    label: 'Extinct in the Wild',
+    isThreatened: true,
+    isSensitive: true,
+    description: 'Known only to survive in cultivation, captivity, or naturalized populations outside historic range.',
+  },
+  CR: {
+    label: 'Critically Endangered',
+    isThreatened: true,
+    isSensitive: true,
+    description: 'Facing an extremely high risk of extinction in the wild.',
+  },
+  EN: {
+    label: 'Endangered',
+    isThreatened: true,
+    isSensitive: true,
+    description: 'Facing a very high risk of extinction in the wild.',
+  },
+  VU: {
+    label: 'Vulnerable',
+    isThreatened: true,
+    isSensitive: true,
+    description: 'Facing a high risk of extinction in the wild.',
+  },
+  NT: {
+    label: 'Near Threatened',
+    isThreatened: false,
+    isSensitive: true,
+    description: 'Close to qualifying for, or likely to qualify for, a threatened category in the near future.',
+  },
+  LC: {
+    label: 'Least Concern',
+    isThreatened: false,
+    isSensitive: false,
+    description: 'Evaluated and found to be relatively widespread and abundant.',
+  },
+  DD: {
+    label: 'Data Deficient',
+    isThreatened: false,
+    isSensitive: false,
+    description: 'Inadequate information to make a direct or indirect assessment of extinction risk.',
+  },
+  NE: {
+    label: 'Not Evaluated',
+    isThreatened: false,
+    isSensitive: false,
+    description: 'Not yet evaluated against IUCN Red List criteria.',
+  },
+  UNAVAILABLE: {
+    label: 'Data Unavailable',
+    isThreatened: false,
+    isSensitive: false,
+    description: 'No verified IUCN Red List record could be matched automatically for this name.',
+  },
+};
+
+const VALID_CONSERVATION_CODES = new Set<ConservationStatusCode>(
+  Object.keys(CONSERVATION_STATUS_META) as ConservationStatusCode[],
+);
+
+export function normalizeConservationCode(raw: unknown): ConservationStatusCode {
+  if (typeof raw !== 'string') return 'UNAVAILABLE';
+  const upper = raw.trim().toUpperCase();
+  if (VALID_CONSERVATION_CODES.has(upper as ConservationStatusCode)) {
+    return upper as ConservationStatusCode;
+  }
+  const map: Record<string, ConservationStatusCode> = {
+    EXTINCT: 'EX',
+    EXTINCT_IN_THE_WILD: 'EW',
+    CRITICALLY_ENDANGERED: 'CR',
+    ENDANGERED: 'EN',
+    VULNERABLE: 'VU',
+    NEAR_THREATENED: 'NT',
+    LEAST_CONCERN: 'LC',
+    DATA_DEFICIENT: 'DD',
+    NOT_EVALUATED: 'NE',
+  };
+  return map[upper] ?? 'UNAVAILABLE';
+}
+
+export function isSensitiveConservationStatus(code: ConservationStatusCode): boolean {
+  return CONSERVATION_STATUS_META[code]?.isSensitive ?? false;
+}
+
+export function isSafeHttpsUrl(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 1000) return false;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function isSafeImageDisplayUrl(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0) return false;
+  if (/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(value)) {
+    return true;
+  }
+  return isSafeHttpsUrl(value);
+}
+
+/**
+ * Protects wildlife locations before storing a public sighting document.
+ * Sensitive species/habitats are snapped to a ~0.1 deg grid with bounded random offset
+ * so the true location stays within an approximate 15 km radius without exposing coordinates.
+ * Standard sightings are rounded to ~0.01 deg (~1.1 km) with a 2 km uncertainty radius.
+ */
+export function obfuscateCoordinates(
+  lat: number,
+  lng: number,
+  isSensitive: boolean,
+): {
+  publicLat: number;
+  publicLng: number;
+  uncertaintyRadiusKm: number;
+  locationObfuscated: boolean;
+} {
+  const safeLat = clampNumber(lat, -85, 85, 0);
+  const safeLng = clampNumber(lng, -180, 180, 0);
+
+  if (isSensitive) {
+    const grid = 0.1;
+    const snappedLat = Math.round(safeLat / grid) * grid;
+    const snappedLng = Math.round(safeLng / grid) * grid;
+    const jitterLat = (Math.random() - 0.5) * 0.12;
+    const jitterLng = (Math.random() - 0.5) * 0.12;
+    const publicLat = Number(clampNumber(snappedLat + jitterLat, -84.9, 84.9, 0).toFixed(2));
+    const publicLng = Number(clampNumber(snappedLng + jitterLng, -179.9, 179.9, 0).toFixed(2));
+    return {
+      publicLat,
+      publicLng,
+      uncertaintyRadiusKm: SCHEMA_LIMITS.sensitiveUncertaintyKm,
+      locationObfuscated: true,
+    };
+  }
+
+  return {
+    publicLat: Number(safeLat.toFixed(2)),
+    publicLng: Number(safeLng.toFixed(2)),
+    uncertaintyRadiusKm: SCHEMA_LIMITS.standardUncertaintyKm,
+    locationObfuscated: false,
+  };
+}
+
+export function getTodayIsoDate(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function isValidIsoDate(value: unknown): value is string {
+  if (typeof value !== 'string' || !SCHEMA_LIMITS.datePattern.test(value)) return false;
+  const parsed = Date.parse(`${value}T00:00:00Z`);
+  if (!Number.isFinite(parsed)) return false;
+  const [y, m, d] = value.split('-').map(Number);
+  const check = new Date(Date.UTC(y, m - 1, d));
+  return (
+    check.getUTCFullYear() === y &&
+    check.getUTCMonth() === m - 1 &&
+    check.getUTCDate() === d &&
+    y >= 1900 &&
+    y <= 2100
+  );
+}
 
 const VALID_CATEGORIES = new Set<BiologicalCategory>([
   'Mammals',
@@ -123,12 +315,7 @@ export function sanitizeBoundingBox(raw: unknown): [number, number, number, numb
   if (xmax < xmin) [xmin, xmax] = [xmax, xmin];
   if (ymax - ymin < 10) ymax = Math.min(1000, ymin + 10);
   if (xmax - xmin < 10) xmax = Math.min(1000, xmin + 10);
-  return [
-    Math.round(ymin),
-    Math.round(xmin),
-    Math.round(ymax),
-    Math.round(xmax),
-  ];
+  return [Math.round(ymin), Math.round(xmin), Math.round(ymax), Math.round(xmax)];
 }
 
 export function sanitizeAnimal(raw: unknown, index: number): IdentifiedAnimal {
@@ -139,9 +326,7 @@ export function sanitizeAnimal(raw: unknown, index: number): IdentifiedAnimal {
       : {}
   ) as Record<string, unknown>;
   const info = (
-    obj.additionalInfo && typeof obj.additionalInfo === 'object'
-      ? obj.additionalInfo
-      : {}
+    obj.additionalInfo && typeof obj.additionalInfo === 'object' ? obj.additionalInfo : {}
   ) as Record<string, unknown>;
 
   const rawId = typeof obj.id === 'string' ? obj.id.replace(/[^a-zA-Z0-9_\-]/g, '') : '';
@@ -176,6 +361,53 @@ export function sanitizeAnimal(raw: unknown, index: number): IdentifiedAnimal {
         .slice(0, SCHEMA_LIMITS.maxFacts)
         .map((f) => f.trim().slice(0, SCHEMA_LIMITS.factMaxLength))
     : [];
+
+  const additionalInfo: AdditionalAnimalInfo = {
+    naturalHabitat: clampString(
+      info.naturalHabitat,
+      SCHEMA_LIMITS.habitatMaxLength,
+      'Not reliably determinable without confirmed species identification.',
+    ),
+    geographicDistribution: clampString(
+      info.geographicDistribution,
+      SCHEMA_LIMITS.distributionMaxLength,
+      'Not reliably determinable from this image alone.',
+    ),
+    diet: clampString(
+      info.diet,
+      SCHEMA_LIMITS.dietMaxLength,
+      'Not reliably determinable without confirmed species identification.',
+    ),
+    generalCharacteristics: clampString(
+      info.generalCharacteristics,
+      SCHEMA_LIMITS.generalCharMaxLength,
+      'Provide a clearer, closer photograph for fuller species details.',
+    ),
+    interestingFacts,
+  };
+
+  const behaviour = clampNullableString(info.behaviour, SCHEMA_LIMITS.behaviourMaxLength);
+  if (behaviour) {
+    additionalInfo.behaviour = behaviour;
+  }
+
+  if (Array.isArray(info.generalThreats)) {
+    const threats = info.generalThreats
+      .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+      .slice(0, SCHEMA_LIMITS.maxThreats)
+      .map((t) => t.trim().slice(0, SCHEMA_LIMITS.threatMaxLength));
+    if (threats.length > 0) {
+      additionalInfo.generalThreats = threats;
+    }
+  }
+
+  const protectionNotes = clampNullableString(
+    info.protectionNotes,
+    SCHEMA_LIMITS.protectionNotesMaxLength,
+  );
+  if (protectionNotes) {
+    additionalInfo.protectionNotes = protectionNotes;
+  }
 
   return {
     id,
@@ -224,29 +456,7 @@ export function sanitizeAnimal(raw: unknown, index: number): IdentifiedAnimal {
         'Only partial physical appearance is visible in the provided photograph.',
       ),
     },
-    additionalInfo: {
-      naturalHabitat: clampString(
-        info.naturalHabitat,
-        SCHEMA_LIMITS.habitatMaxLength,
-        'Not reliably determinable without confirmed species identification.',
-      ),
-      geographicDistribution: clampString(
-        info.geographicDistribution,
-        SCHEMA_LIMITS.distributionMaxLength,
-        'Not reliably determinable from this image alone.',
-      ),
-      diet: clampString(
-        info.diet,
-        SCHEMA_LIMITS.dietMaxLength,
-        'Not reliably determinable without confirmed species identification.',
-      ),
-      generalCharacteristics: clampString(
-        info.generalCharacteristics,
-        SCHEMA_LIMITS.generalCharMaxLength,
-        'Provide a clearer, closer photograph for fuller species details.',
-      ),
-      interestingFacts,
-    },
+    additionalInfo,
   };
 }
 
@@ -261,7 +471,6 @@ export function sanitizeAnalysisResponse(raw: unknown): AnalysisResponse {
     ? obj.animals.slice(0, SCHEMA_LIMITS.maxAnimals).map((a, i) => sanitizeAnimal(a, i))
     : [];
 
-  // Reconcile status with animal count strictly
   if (status !== 'poor_quality') {
     if (animals.length === 0) {
       status = 'no_animal';
@@ -366,6 +575,9 @@ export function deriveRecordSummary(
     hasLocalPhoto,
     animals: analysis.animals.slice(0, SCHEMA_LIMITS.maxAnimals),
     isSaved,
-    userNotes: typeof userNotes === 'string' ? userNotes.trim().slice(0, SCHEMA_LIMITS.userNotesMaxLength) : '',
+    userNotes:
+      typeof userNotes === 'string'
+        ? userNotes.trim().slice(0, SCHEMA_LIMITS.userNotesMaxLength)
+        : '',
   };
 }

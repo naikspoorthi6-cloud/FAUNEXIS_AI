@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { Camera, Cloud, LogOut, ShieldCheck, Trash2 } from 'lucide-react';
+import { Camera, Cloud, LogOut, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { PWAInstallButton } from '../components/PWAInstallButton';
+import { FIREBASE_PROJECT_ID, FIRESTORE_DATABASE_ID } from '../lib/firebase';
 import { clearAllLocalPhotos, getLocalPhotoCount } from '../lib/localStore';
 import type { UserPreferences } from '../types/faunexis';
 
@@ -11,8 +12,11 @@ interface SettingsScreenProps {
   authBusy: boolean;
   preferences: UserPreferences;
   recordCount: number;
+  pendingLocalCount: number;
+  syncing: boolean;
   onSignIn: () => void;
   onSignOut: () => void;
+  onSyncNow: () => void;
   onUpdatePreferences: (next: UserPreferences) => void;
   onClearHistory: () => Promise<void>;
   onPhotosCleared: () => void;
@@ -57,8 +61,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   authBusy,
   preferences,
   recordCount,
+  pendingLocalCount,
+  syncing,
   onSignIn,
   onSignOut,
+  onSyncNow,
   onUpdatePreferences,
   onClearHistory,
   onPhotosCleared,
@@ -174,13 +181,26 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   {user.displayName || 'Google Account'}
                 </p>
                 <p className="text-xs text-ink-500 truncate">{user.email}</p>
-                <p className="mt-2 text-xs leading-relaxed text-ink-700">
-                  Identification records and preferences sync to your private Firestore database. Photographs remain stored locally on this device.
-                </p>
+                {user.emailVerified ? (
+                  <p className="mt-2 text-xs leading-relaxed text-ink-700">
+                    Analyzed identification records and preferences sync to your private Firestore database (project{' '}
+                    <span className="font-mono text-[11px]">{FIREBASE_PROJECT_ID}</span>, database{' '}
+                    <span className="font-mono text-[11px]">{FIRESTORE_DATABASE_ID}</span>). Photographs stay stored locally on this device.
+                  </p>
+                ) : (
+                  <p className="mt-2 text-xs leading-relaxed text-[#92400E]">
+                    This account email is not verified. Cloud sync requires a verified Google email, so new scans are saved locally only.
+                  </p>
+                )}
+                {pendingLocalCount > 0 && (
+                  <p className="mt-1.5 text-xs font-medium text-[#92400E] tabular-nums">
+                    {pendingLocalCount} local {pendingLocalCount === 1 ? 'entry is' : 'entries are'} waiting to sync to Firestore.
+                  </p>
+                )}
               </div>
             ) : (
               <p className="mt-2 text-sm leading-relaxed text-ink-700">
-                Sign in with Google to store your detection history and preferences in Cloud Firestore. Without signing in, entries remain saved only in this browser.
+                Sign in with Google to store your analyzed detection history and preferences in Cloud Firestore. Without signing in, entries remain saved only in this browser and will not appear in Firebase.
               </p>
             )}
           </div>
@@ -189,15 +209,28 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
         <div className="mt-5 flex flex-wrap items-center gap-3">
           {user ? (
-            <button
-              type="button"
-              disabled={authBusy}
-              onClick={onSignOut}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-line bg-white px-4 py-2 text-sm font-medium text-ink-900 hover:bg-forest-50 disabled:opacity-50 whitespace-nowrap transition-colors"
-            >
-              <LogOut className="h-4 w-4" aria-hidden="true" />
-              Sign out
-            </button>
+            <>
+              {user.emailVerified && pendingLocalCount > 0 && (
+                <button
+                  type="button"
+                  disabled={syncing}
+                  onClick={onSyncNow}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-forest-800 px-4 py-2 text-sm font-semibold text-white hover:bg-forest-900 disabled:opacity-50 whitespace-nowrap transition-colors"
+                >
+                  <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
+                  {syncing ? 'Syncing…' : `Sync local entries (${pendingLocalCount})`}
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={authBusy}
+                onClick={onSignOut}
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-line bg-white px-4 py-2 text-sm font-medium text-ink-900 hover:bg-forest-50 disabled:opacity-50 whitespace-nowrap transition-colors"
+              >
+                <LogOut className="h-4 w-4" aria-hidden="true" />
+                Sign out
+              </button>
+            </>
           ) : (
             <button
               type="button"

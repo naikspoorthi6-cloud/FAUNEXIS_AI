@@ -35,8 +35,11 @@ export interface AdditionalAnimalInfo {
   naturalHabitat: string;
   geographicDistribution: string;
   diet: string;
+  behaviour?: string;
   generalCharacteristics: string;
   interestingFacts: string[];
+  generalThreats?: string[];
+  protectionNotes?: string;
 }
 
 export interface IdentifiedAnimal {
@@ -124,11 +127,90 @@ export interface TrackedLiveAnimal {
   firstSeenMs: number;
 }
 
+export type ConservationStatusCode =
+  | 'EX'
+  | 'EW'
+  | 'CR'
+  | 'EN'
+  | 'VU'
+  | 'NT'
+  | 'LC'
+  | 'DD'
+  | 'NE'
+  | 'UNAVAILABLE';
+
+export interface ConservationInfo {
+  queryName: string;
+  matchedScientificName: string | null;
+  matchedCommonName: string | null;
+  statusCode: ConservationStatusCode;
+  statusLabel: string;
+  isThreatened: boolean;
+  isSensitive: boolean;
+  authority: string | null;
+  assessmentSource: string | null;
+  sourceUrl: string | null;
+  wikipediaUrl: string | null;
+  summary: string | null;
+  threats: string[];
+  protectionActions: string[];
+  retrievedAtMs: number;
+}
+
+export type SightingModerationStatus = 'pending' | 'approved' | 'rejected';
+
+export interface SightingReport {
+  id: string;
+  reporterId: string;
+  reporterName: string;
+  animalName: string;
+  scientificName: string | null;
+  sightingDate: string;
+  generalLocation: string;
+  description: string;
+  photoUrl: string | null;
+  hasLocalPhoto: boolean;
+  conservationStatus: ConservationStatusCode;
+  isSensitive: boolean;
+  locationObfuscated: boolean;
+  publicLat: number;
+  publicLng: number;
+  uncertaintyRadiusKm: number;
+  moderationStatus: SightingModerationStatus;
+  moderationNote: string;
+  reviewedBy: string | null;
+  reviewedAtMs: number | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+  /** Local data URL populated from IndexedDB on the uploader's device when available. */
+  localPhotoDataUrl?: string | null;
+}
+
+export interface SightingDraft {
+  animalName: string;
+  scientificName: string | null;
+  conservationStatus: ConservationStatusCode;
+  isSensitive: boolean;
+  imageDataUrl?: string | null;
+  thumbnailDataUrl?: string | null;
+  description?: string;
+}
+
+export interface GeocodeSuggestion {
+  displayName: string;
+  lat: number;
+  lng: number;
+}
+
+export type SightingsTab = 'map' | 'report' | 'mine' | 'moderation';
+
 export type AppScreen =
   | 'home'
   | 'live'
   | 'upload'
   | 'results'
+  | 'sightings'
+  | 'conservation'
   | 'history'
   | 'settings';
 
