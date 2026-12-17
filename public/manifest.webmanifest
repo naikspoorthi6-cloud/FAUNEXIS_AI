@@ -1,0 +1,33 @@
+{
+  "id": "/",
+  "name": "FAUNEXIS AI",
+  "short_name": "FAUNEXIS",
+  "description": "See Nature. Recognize Intelligence. AI-powered animal detection, recognition, and classification.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "theme_color": "#14452F",
+  "background_color": "#0D2B1D",
+  "categories": ["education", "utilities", "photography"],
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

@@ -1,0 +1,540 @@
+import React, { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Bookmark,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  Home,
+  MinusCircle,
+  ScanSearch,
+  Trash2,
+} from 'lucide-react';
+import { AnnotatedPhoto } from '../components/AnnotatedPhoto';
+import { ConfirmDialog } from '../components/ConfirmDialog';
+import { formatDetectionDateTime } from '../lib/formatters';
+import { SCHEMA_LIMITS } from '../lib/schemaLimits';
+import type { DetectionRecord, IdentifiedAnimal, UserPreferences } from '../types/faunexis';
+
+interface ResultsScreenProps {
+  record: DetectionRecord;
+  isPersisted: boolean;
+  imageQualityNotes?: string | null;
+  preferences: UserPreferences;
+  saving: boolean;
+  onBack: () => void;
+  onGoHome: () => void;
+  onAnalyzeAnother: () => void;
+  onToggleSave: (record: DetectionRecord, userNotes: string) => Promise<void>;
+  onSaveNotes: (record: DetectionRecord, userNotes: string) => Promise<void>;
+  onDelete: (record: DetectionRecord) => Promise<void>;
+}
+
+const ColorDot: React.FC<{ hex: string; label: string }> = ({ hex, label }) => (
+  <svg
+    width="18"
+    height="18"
+    viewBox="0 0 18 18"
+    className="shrink-0"
+    aria-label={`${label} color swatch`}
+  >
+    <circle cx="9" cy="9" r="7.5" fill={hex} stroke="#CBD5CE" strokeWidth="1" />
+  </svg>
+);
+
+const ConfidenceMeter: React.FC<{ value: number; uncertain: boolean }> = ({
+  value,
+  uncertain,
+}) => {
+  const clamped = Math.max(0, Math.min(100, value));
+  const barColor = uncertain ? '#B45309' : clamped >= 70 ? '#14452F' : '#247850';
+  return (
+    <svg
+      viewBox="0 0 100 6"
+      preserveAspectRatio="none"
+      className="h-2 w-full rounded-full overflow-hidden"
+      role="progressbar"
+      aria-valuenow={clamped}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-label={`Confidence ${clamped} percent`}
+    >
+      <rect x="0" y="0" width="100" height="6" rx="3" fill="#E7EFEA" />
+      <rect x="0" y="0" width={clamped} height="6" rx="3" fill={barColor} />
+    </svg>
+  );
+};
+
+export const ResultsScreen: React.FC<ResultsScreenProps> = ({
+  record,
+  isPersisted,
+  imageQualityNotes,
+  preferences,
+  saving,
+  onBack,
+  onGoHome,
+  onAnalyzeAnother,
+  onToggleSave,
+  onSaveNotes,
+  onDelete,
+}) => {
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  const [showBoxes, setShowBoxes] = useState(preferences.showBoundingBoxes);
+  const [notesDraft, setNotesDraft] = useState(record.userNotes);
+  const [notesSavedNotice, setNotesSavedNotice] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+
+  useEffect(() => {
+    setSelectedIndex(0);
+    setNotesDraft(record.userNotes);
+    setNotesSavedNotice(false);
+  }, [record.id, record.userNotes]);
+
+  const activeAnimal: IdentifiedAnimal | null =
+    record.animals.length > 0 ? record.animals[selectedIndex] ?? record.animals[0] : null;
+
+  const isPositive =
+    record.status === 'identified' || record.status === 'multiple_identified';
+  const isUncertain = record.status === 'uncertain';
+
+  const statusMeta = isPositive
+    ? {
+        icon: CheckCircle2,
+        tone: 'text-[#166534] bg-[#ECFDF3] border-[#BBF7D0]',
+        headline:
+          record.animalCount > 1
+            ? `${record.animalCount} Animals Detected`
+            : 'Animal Detected',
+      }
+    : isUncertain
+      ? {
+          icon: AlertTriangle,
+          tone: 'text-[#92400E] bg-[#FFFBEB] border-[#FDE68A]',
+          headline: 'Animal Detected, but Identification Uncertain.',
+        }
+      : record.status === 'poor_quality'
+        ? {
+            icon: AlertTriangle,
+            tone: 'text-ink-700 bg-white border-line',
+            headline: 'Image Quality Insufficient',
+          }
+        : {
+            icon: MinusCircle,
+            tone: 'text-ink-700 bg-white border-line',
+            headline: 'No Animal Found in This Image.',
+          };
+
+  const StatusIcon = statusMeta.icon;
+  const notesDirty = notesDraft.trim() !== record.userNotes.trim();
+
+  const handleSaveNotesClick = async () => {
+    await onSaveNotes(record, notesDraft);
+    setNotesSavedNotice(true);
+    window.setTimeout(() => setNotesSavedNotice(false), 2200);
+  };
+
+  const handleConfirmDelete = async () => {
+    setDeleting(true);
+    try {
+      await onDelete(record);
+    } finally {
+      setDeleting(false);
+      setConfirmDelete(false);
+    }
+  };
+
+  return (
+    <div className="space-y-7">
+      {/* Top Action Row */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <button
+          type="button"
+          onClick={onBack}
+          className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-line bg-white px-4 py-2 text-sm font-medium text-ink-900 hover:bg-forest-50 whitespace-nowrap transition-colors"
+        >
+          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+          Back
+        </button>
+
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => void onToggleSave(record, notesDraft)}
+            className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold whitespace-nowrap transition-colors disabled:opacity-50 ${
+              record.isSaved
+                ? 'bg-forest-800 text-white hover:bg-forest-900'
+                : 'border border-line bg-white text-ink-900 hover:bg-forest-50'
+            }`}
+          >
+            <Bookmark className={`h-4 w-4 ${record.isSaved ? 'fill-current' : ''}`} aria-hidden="true" />
+            {record.isSaved ? 'Saved' : isPersisted ? 'Save entry' : 'Save result'}
+          </button>
+
+          {isPersisted && (
+            <button
+              type="button"
+              onClick={() => setConfirmDelete(true)}
+              aria-label="Delete detection entry"
+              className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-line bg-white text-ink-700 hover:border-[#FECACA] hover:text-[#991B1B] transition-colors"
+            >
+              <Trash2 className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Outcome Banner */}
+      <div className={`flex items-start gap-3.5 rounded-2xl border px-5 py-4 ${statusMeta.tone}`}>
+        <StatusIcon className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
+        <div className="min-w-0">
+          <p className="text-sm font-semibold sm:text-base">{statusMeta.headline}</p>
+          {record.summaryMessage && record.summaryMessage !== statusMeta.headline && (
+            <p className="mt-1 text-sm opacity-90">{record.summaryMessage}</p>
+          )}
+          {imageQualityNotes && (
+            <p className="mt-1 text-xs opacity-80">{imageQualityNotes}</p>
+          )}
+          <p className="mt-1.5 text-xs opacity-75 tabular-nums">
+            {record.source === 'camera' ? 'Live camera capture' : 'Uploaded photograph'} ·{' '}
+            {formatDetectionDateTime(record.createdAtMs)}
+            {isPersisted ? ` · ${record.storageScope === 'cloud' ? 'Synced to cloud' : 'Saved on device'}` : ' · Not yet saved'}
+          </p>
+        </div>
+      </div>
+
+      {/* Main Split: Photo + Multi-Animal Selector | Selected Animal Information */}
+      <div className="grid grid-cols-1 gap-7 lg:grid-cols-12 items-start">
+        <div className="space-y-4 lg:col-span-5 lg:sticky lg:top-24">
+          <AnnotatedPhoto
+            src={record.imageDataUrl || record.thumbnailDataUrl}
+            alt={activeAnimal ? `${activeAnimal.commonName} photograph` : 'Analyzed photograph'}
+            animals={record.animals}
+            selectedIndex={selectedIndex}
+            onSelectAnimal={setSelectedIndex}
+            showBoxes={showBoxes}
+            showConfidence={preferences.showConfidence}
+          />
+
+          {record.animals.length > 0 && (record.imageDataUrl || record.thumbnailDataUrl) && (
+            <div className="flex items-center justify-between gap-2 text-xs text-ink-500">
+              <span>
+                {record.animals.length > 1
+                  ? 'Tap any bounding box or tab to inspect each animal.'
+                  : 'Bounding box shows the localized animal.'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowBoxes((prev) => !prev)}
+                className="inline-flex min-h-[36px] items-center gap-1.5 font-semibold text-forest-800 hover:text-forest-900 whitespace-nowrap shrink-0"
+              >
+                {showBoxes ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                {showBoxes ? 'Hide boxes' : 'Show boxes'}
+              </button>
+            </div>
+          )}
+
+          {/* Multiple Animal Tabs */}
+          {record.animals.length > 1 && (
+            <div className="rounded-2xl border border-line bg-white p-3">
+              <p className="px-2 pb-2 text-xs font-semibold text-ink-500">
+                Detected animals ({record.animals.length})
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {record.animals.map((animal, idx) => {
+                  const selected = idx === selectedIndex;
+                  return (
+                    <button
+                      key={animal.id}
+                      type="button"
+                      onClick={() => setSelectedIndex(idx)}
+                      className={`min-h-[40px] rounded-xl px-3 py-1.5 text-left text-xs font-medium tabular-nums transition-colors ${
+                        selected
+                          ? 'bg-forest-800 text-white'
+                          : 'bg-forest-50 text-ink-900 hover:bg-forest-100'
+                      }`}
+                    >
+                      {idx + 1}. {animal.commonName}
+                      {preferences.showConfidence ? ` · ${animal.confidence}%` : ''}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Personal Field Notes */}
+          <div className="rounded-2xl border border-line bg-white p-5">
+            <label htmlFor="field-notes" className="block text-sm font-semibold text-ink-900">
+              Field notes
+            </label>
+            <textarea
+              id="field-notes"
+              rows={3}
+              maxLength={SCHEMA_LIMITS.userNotesMaxLength}
+              value={notesDraft}
+              onChange={(e) => setNotesDraft(e.target.value)}
+              placeholder="Add location, behavior, or sighting notes…"
+              className="mt-2.5 w-full resize-y rounded-xl border border-line bg-forest-50/60 px-3.5 py-2.5 text-sm text-ink-900 placeholder:text-ink-400 focus:border-forest-700 focus:bg-white focus:outline-none"
+            />
+            <div className="mt-2.5 flex items-center justify-between gap-3">
+              <span className="text-xs text-ink-500 tabular-nums">
+                {notesSavedNotice
+                  ? 'Note saved'
+                  : `${notesDraft.length} / ${SCHEMA_LIMITS.userNotesMaxLength}`}
+              </span>
+              <button
+                type="button"
+                disabled={saving || (!notesDirty && isPersisted)}
+                onClick={() => void handleSaveNotesClick()}
+                className="min-h-[40px] rounded-xl bg-forest-800 px-4 py-1.5 text-xs font-semibold text-white hover:bg-forest-900 disabled:opacity-45 whitespace-nowrap transition-colors"
+              >
+                Save note
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Right Column: Detailed Animal Information Page */}
+        <div className="space-y-6 lg:col-span-7">
+          {!activeAnimal ? (
+            <div className="rounded-2xl border border-line bg-white p-7">
+              <h1 className="font-display text-2xl font-semibold text-ink-900 sm:text-3xl">
+                {record.status === 'poor_quality'
+                  ? 'Could not inspect this photograph'
+                  : 'No Animal Found in This Image.'}
+              </h1>
+              <p className="mt-3 text-sm leading-relaxed text-ink-700">
+                {record.status === 'poor_quality'
+                  ? 'The photograph appears too blurry, dark, or overexposed to verify whether an animal is present. Try capturing a sharper, better-lit photo.'
+                  : 'Humans, vehicles, plants, furniture, toys, artwork, and empty landscapes are intentionally excluded so FAUNEXIS AI does not fabricate animal identifications.'}
+              </p>
+              <div className="mt-6 flex flex-wrap gap-3">
+                <button
+                  type="button"
+                  onClick={onAnalyzeAnother}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-forest-800 px-5 py-2.5 text-sm font-semibold text-white hover:bg-forest-900 whitespace-nowrap transition-colors"
+                >
+                  <ScanSearch className="h-4 w-4" aria-hidden="true" />
+                  Try another photo
+                </button>
+                <button
+                  type="button"
+                  onClick={onGoHome}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-line bg-white px-5 py-2.5 text-sm font-medium text-ink-900 hover:bg-forest-50 whitespace-nowrap transition-colors"
+                >
+                  <Home className="h-4 w-4" aria-hidden="true" />
+                  Return home
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* A. Identification & Taxonomy */}
+              <section className="rounded-2xl border border-line bg-white p-6 sm:p-7">
+                <p className="text-xs font-medium text-ink-500">
+                  {activeAnimal.biologicalCategory}
+                  {record.animals.length > 1
+                    ? ` · Animal ${selectedIndex + 1} of ${record.animals.length}`
+                    : ''}
+                </p>
+                <h1 className="mt-1.5 font-display text-3xl font-semibold tracking-tight text-ink-900 text-balance sm:text-4xl">
+                  {activeAnimal.commonName}
+                </h1>
+                {activeAnimal.scientificName && (
+                  <p className="mt-1 font-display text-lg italic text-ink-500">
+                    {activeAnimal.scientificName}
+                  </p>
+                )}
+
+                <dl className="mt-6 grid grid-cols-1 gap-x-6 gap-y-4 border-t border-line pt-5 sm:grid-cols-3">
+                  <div>
+                    <dt className="text-xs text-ink-500">Biological category</dt>
+                    <dd className="mt-1 text-sm font-semibold text-ink-900">
+                      {activeAnimal.biologicalCategory}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs text-ink-500">Species</dt>
+                    <dd className="mt-1 text-sm font-semibold text-ink-900">
+                      {activeAnimal.species || 'Not reliably determinable'}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs text-ink-500">Breed or subspecies</dt>
+                    <dd className="mt-1 text-sm font-semibold text-ink-900">
+                      {activeAnimal.breedOrSubspecies || 'Not determinable'}
+                    </dd>
+                  </div>
+                </dl>
+
+                {/* Confidence Block */}
+                <div className="mt-6 border-t border-line pt-5">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="text-sm font-semibold text-ink-900">AI confidence</span>
+                    <span className="font-mono text-lg font-medium text-ink-900 tabular-nums">
+                      {activeAnimal.confidence}%
+                    </span>
+                  </div>
+                  <div className="mt-2">
+                    <ConfidenceMeter
+                      value={activeAnimal.confidence}
+                      uncertain={activeAnimal.identificationStatus === 'uncertain'}
+                    />
+                  </div>
+                  <p className="mt-2.5 text-xs leading-relaxed text-ink-700">
+                    {activeAnimal.confidenceNote}
+                  </p>
+                  <p className="mt-1 text-xs text-ink-500">
+                    Confidence reflects visible cues in this photograph and is not a guarantee of correctness.
+                  </p>
+                </div>
+              </section>
+
+              {/* B. Visible Physical Characteristics */}
+              <section className="rounded-2xl border border-line bg-white p-6 sm:p-7">
+                <h2 className="font-display text-xl font-semibold text-ink-900">
+                  Visible physical characteristics
+                </h2>
+                <p className="mt-1 text-xs text-ink-500">
+                  Based strictly on features visible in this photograph.
+                </p>
+
+                <div className="mt-5 grid grid-cols-1 gap-5 sm:grid-cols-2">
+                  <div>
+                    <h3 className="text-xs font-medium text-ink-500">Primary color</h3>
+                    <div className="mt-2 flex items-center gap-2.5">
+                      <ColorDot
+                        hex={activeAnimal.physicalCharacteristics.primaryColorHex}
+                        label={activeAnimal.physicalCharacteristics.primaryColor}
+                      />
+                      <span className="text-sm font-semibold text-ink-900">
+                        {activeAnimal.physicalCharacteristics.primaryColor}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div>
+                    <h3 className="text-xs font-medium text-ink-500">Secondary colors</h3>
+                    {activeAnimal.physicalCharacteristics.secondaryColors.length > 0 ? (
+                      <div className="mt-2 flex flex-wrap gap-x-4 gap-y-2">
+                        {activeAnimal.physicalCharacteristics.secondaryColors.map((c, idx) => (
+                          <div key={`${c.name}_${idx}`} className="flex items-center gap-2">
+                            <ColorDot hex={c.hex} label={c.name} />
+                            <span className="text-sm text-ink-900">{c.name}</span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="mt-2 text-sm text-ink-500">None prominent</p>
+                    )}
+                  </div>
+                </div>
+
+                <dl className="mt-5 space-y-4 border-t border-line pt-5">
+                  <div>
+                    <dt className="text-xs font-medium text-ink-500">Patterns and markings</dt>
+                    <dd className="mt-1 text-sm leading-relaxed text-ink-900">
+                      {activeAnimal.physicalCharacteristics.patternsAndMarkings}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs font-medium text-ink-500">Approximate appearance</dt>
+                    <dd className="mt-1 text-sm leading-relaxed text-ink-900">
+                      {activeAnimal.physicalCharacteristics.approximateAppearance}
+                    </dd>
+                  </div>
+                </dl>
+              </section>
+
+              {/* C. Habitat & Ecology */}
+              <section className="rounded-2xl border border-line bg-white p-6 sm:p-7">
+                <h2 className="font-display text-xl font-semibold text-ink-900">
+                  Habitat and biology
+                </h2>
+                <dl className="mt-5 divide-y divide-line">
+                  <div className="pb-4">
+                    <dt className="text-xs font-medium text-ink-500">Natural habitat</dt>
+                    <dd className="mt-1 text-sm leading-relaxed text-ink-900">
+                      {activeAnimal.additionalInfo.naturalHabitat}
+                    </dd>
+                  </div>
+                  <div className="py-4">
+                    <dt className="text-xs font-medium text-ink-500">Geographic distribution</dt>
+                    <dd className="mt-1 text-sm leading-relaxed text-ink-900">
+                      {activeAnimal.additionalInfo.geographicDistribution}
+                    </dd>
+                  </div>
+                  <div className="py-4">
+                    <dt className="text-xs font-medium text-ink-500">Diet</dt>
+                    <dd className="mt-1 text-sm leading-relaxed text-ink-900">
+                      {activeAnimal.additionalInfo.diet}
+                    </dd>
+                  </div>
+                  <div className="pt-4">
+                    <dt className="text-xs font-medium text-ink-500">General characteristics</dt>
+                    <dd className="mt-1 text-sm leading-relaxed text-ink-900">
+                      {activeAnimal.additionalInfo.generalCharacteristics}
+                    </dd>
+                  </div>
+                </dl>
+              </section>
+
+              {/* D. Interesting Facts */}
+              {activeAnimal.additionalInfo.interestingFacts.length > 0 && (
+                <section className="rounded-2xl border border-line bg-white p-6 sm:p-7">
+                  <h2 className="font-display text-xl font-semibold text-ink-900">
+                    Interesting facts
+                  </h2>
+                  <ol className="mt-4 divide-y divide-line">
+                    {activeAnimal.additionalInfo.interestingFacts.map((fact, idx) => (
+                      <li key={idx} className="flex gap-4 py-3.5 first:pt-0 last:pb-0">
+                        <span className="font-mono text-xs font-medium text-forest-800 tabular-nums pt-0.5 shrink-0">
+                          {String(idx + 1).padStart(2, '0')}.
+                        </span>
+                        <p className="text-sm leading-relaxed text-ink-900">{fact}</p>
+                      </li>
+                    ))}
+                  </ol>
+                </section>
+              )}
+
+              {/* Footer Actions */}
+              <div className="flex flex-wrap gap-3 pt-1">
+                <button
+                  type="button"
+                  onClick={onAnalyzeAnother}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-forest-800 px-5 py-2.5 text-sm font-semibold text-white hover:bg-forest-900 whitespace-nowrap transition-colors"
+                >
+                  <ScanSearch className="h-4 w-4" aria-hidden="true" />
+                  Analyze another photo
+                </button>
+                <button
+                  type="button"
+                  onClick={onGoHome}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-line bg-white px-5 py-2.5 text-sm font-medium text-ink-900 hover:bg-forest-50 whitespace-nowrap transition-colors"
+                >
+                  <Home className="h-4 w-4" aria-hidden="true" />
+                  Return home
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+
+      <ConfirmDialog
+        open={confirmDelete}
+        title="Delete this entry?"
+        description="This removes the identification record and any locally stored photograph for this scan."
+        confirmLabel="Delete entry"
+        destructive
+        busy={deleting}
+        onCancel={() => setConfirmDelete(false)}
+        onConfirm={() => void handleConfirmDelete()}
+      />
+    </div>
+  );
+};

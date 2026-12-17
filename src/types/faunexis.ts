@@ -1,0 +1,142 @@
+export type BiologicalCategory =
+  | 'Mammals'
+  | 'Birds'
+  | 'Reptiles'
+  | 'Amphibians'
+  | 'Fish'
+  | 'Invertebrates'
+  | 'Unknown';
+
+export type PrimaryCategory = BiologicalCategory | 'None';
+
+export type AnalysisStatus =
+  | 'no_animal'
+  | 'identified'
+  | 'multiple_identified'
+  | 'uncertain'
+  | 'poor_quality';
+
+export type DetectionSource = 'upload' | 'camera';
+
+export interface ColorSwatch {
+  name: string;
+  hex: string;
+}
+
+export interface PhysicalCharacteristics {
+  primaryColor: string;
+  primaryColorHex: string;
+  secondaryColors: ColorSwatch[];
+  patternsAndMarkings: string;
+  approximateAppearance: string;
+}
+
+export interface AdditionalAnimalInfo {
+  naturalHabitat: string;
+  geographicDistribution: string;
+  diet: string;
+  generalCharacteristics: string;
+  interestingFacts: string[];
+}
+
+export interface IdentifiedAnimal {
+  id: string;
+  commonName: string;
+  scientificName: string | null;
+  species: string | null;
+  breedOrSubspecies: string | null;
+  identificationStatus: 'identified' | 'uncertain';
+  /** Integer 0..100 representing model confidence estimate (not a guarantee). */
+  confidence: number;
+  confidenceNote: string;
+  biologicalCategory: BiologicalCategory;
+  /** Normalized [ymin, xmin, ymax, xmax] in 0..1000 coordinate space. */
+  boundingBox: [number, number, number, number];
+  physicalCharacteristics: PhysicalCharacteristics;
+  additionalInfo: AdditionalAnimalInfo;
+}
+
+export interface AnalysisResponse {
+  status: AnalysisStatus;
+  summaryMessage: string;
+  imageQualityNotes: string | null;
+  animals: IdentifiedAnimal[];
+}
+
+export interface DetectionRecord {
+  id: string;
+  ownerId: string;
+  status: AnalysisStatus;
+  summaryMessage: string;
+  source: DetectionSource;
+  animalCount: number;
+  primaryName: string;
+  primaryCategory: PrimaryCategory;
+  primaryConfidence: number;
+  hasLocalPhoto: boolean;
+  animals: IdentifiedAnimal[];
+  isSaved: boolean;
+  userNotes: string;
+  /** Epoch milliseconds for uniform rendering across Firestore & local records. */
+  createdAtMs: number;
+  updatedAtMs: number;
+  /** Local object URL / data URL populated from IndexedDB when available. */
+  thumbnailDataUrl?: string | null;
+  imageDataUrl?: string | null;
+  /** Where the structured record is persisted. */
+  storageScope: 'cloud' | 'local';
+}
+
+export interface UserPreferences {
+  savePhotosLocally: boolean;
+  autoSaveHistory: boolean;
+  confidenceThreshold: number;
+  modelQuality: 'fast' | 'accurate';
+  showBoundingBoxes: boolean;
+  showConfidence: boolean;
+}
+
+export const DEFAULT_PREFERENCES: UserPreferences = {
+  savePhotosLocally: true,
+  autoSaveHistory: true,
+  confidenceThreshold: 0.6,
+  modelQuality: 'fast',
+  showBoundingBoxes: true,
+  showConfidence: true,
+};
+
+export interface LiveDetectionHint {
+  label: string;
+  confidence: number;
+  /** [ymin, xmin, ymax, xmax] normalized 0..1000 */
+  boundingBox: [number, number, number, number];
+}
+
+export interface TrackedLiveAnimal {
+  trackId: number;
+  label: string;
+  rawClass: string;
+  confidence: number;
+  /** Pixel coordinates [x, y, width, height] in source video space */
+  bbox: [number, number, number, number];
+  status: 'identified' | 'uncertain';
+  lastSeenMs: number;
+  firstSeenMs: number;
+}
+
+export type AppScreen =
+  | 'home'
+  | 'live'
+  | 'upload'
+  | 'results'
+  | 'history'
+  | 'settings';
+
+export const BIOLOGICAL_CATEGORIES: BiologicalCategory[] = [
+  'Mammals',
+  'Birds',
+  'Reptiles',
+  'Amphibians',
+  'Fish',
+  'Invertebrates',
+];

@@ -1,0 +1,370 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isNullableString(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen);
+    }
+
+    function isValidHexColor(val) {
+      return val is string && val.size() == 7 && val.matches('^#[0-9a-fA-F]{6}$');
+    }
+
+    function isValidCategory(val) {
+      return val in [
+        'Mammals',
+        'Birds',
+        'Reptiles',
+        'Amphibians',
+        'Fish',
+        'Invertebrates',
+        'Unknown'
+      ];
+    }
+
+    function isValidPrimaryCategory(val) {
+      return isValidCategory(val) || val == 'None';
+    }
+
+    function isValidStatus(val) {
+      return val in [
+        'no_animal',
+        'identified',
+        'multiple_identified',
+        'uncertain',
+        'poor_quality'
+      ];
+    }
+
+    function isValidColorSwatch(item) {
+      return item is map
+        && item.keys().hasAll(['name', 'hex'])
+        && item.keys().hasOnly(['name', 'hex'])
+        && isNonEmptyString(item.name, 40)
+        && isValidHexColor(item.hex);
+    }
+
+    function isValidPhysical(phys) {
+      return phys is map
+        && phys.keys().hasAll([
+          'primaryColor',
+          'primaryColorHex',
+          'secondaryColors',
+          'patternsAndMarkings',
+          'approximateAppearance'
+        ])
+        && phys.keys().hasOnly([
+          'primaryColor',
+          'primaryColorHex',
+          'secondaryColors',
+          'patternsAndMarkings',
+          'approximateAppearance'
+        ])
+        && isNonEmptyString(phys.primaryColor, 50)
+        && isValidHexColor(phys.primaryColorHex)
+        && phys.secondaryColors is list
+        && phys.secondaryColors.size() <= 6
+        && (phys.secondaryColors.size() == 0 || isValidColorSwatch(phys.secondaryColors[0]))
+        && isNonEmptyString(phys.patternsAndMarkings, 300)
+        && isNonEmptyString(phys.approximateAppearance, 400);
+    }
+
+    function isValidAdditionalInfo(info) {
+      return info is map
+        && info.keys().hasAll([
+          'naturalHabitat',
+          'geographicDistribution',
+          'diet',
+          'generalCharacteristics',
+          'interestingFacts'
+        ])
+        && info.keys().hasOnly([
+          'naturalHabitat',
+          'geographicDistribution',
+          'diet',
+          'generalCharacteristics',
+          'interestingFacts'
+        ])
+        && isNonEmptyString(info.naturalHabitat, 300)
+        && isNonEmptyString(info.geographicDistribution, 300)
+        && isNonEmptyString(info.diet, 300)
+        && isNonEmptyString(info.generalCharacteristics, 500)
+        && info.interestingFacts is list
+        && info.interestingFacts.size() <= 8
+        && (info.interestingFacts.size() == 0 || isNonEmptyString(info.interestingFacts[0], 240));
+    }
+
+    function isValidBoundingBox(box) {
+      return box is list
+        && box.size() == 4
+        && box[0] is number && box[0] >= 0 && box[0] <= 1000
+        && box[1] is number && box[1] >= 0 && box[1] <= 1000
+        && box[2] is number && box[2] >= 0 && box[2] <= 1000
+        && box[3] is number && box[3] >= 0 && box[3] <= 1000;
+    }
+
+    function isValidAnimal(a) {
+      return a is map
+        && a.keys().hasAll([
+          'id',
+          'commonName',
+          'scientificName',
+          'species',
+          'breedOrSubspecies',
+          'identificationStatus',
+          'confidence',
+          'confidenceNote',
+          'biologicalCategory',
+          'boundingBox',
+          'physicalCharacteristics',
+          'additionalInfo'
+        ])
+        && a.keys().hasOnly([
+          'id',
+          'commonName',
+          'scientificName',
+          'species',
+          'breedOrSubspecies',
+          'identificationStatus',
+          'confidence',
+          'confidenceNote',
+          'biologicalCategory',
+          'boundingBox',
+          'physicalCharacteristics',
+          'additionalInfo'
+        ])
+        && isValidId(a.id)
+        && isNonEmptyString(a.commonName, 100)
+        && isNullableString(a.scientificName, 120)
+        && isNullableString(a.species, 120)
+        && isNullableString(a.breedOrSubspecies, 120)
+        && (a.identificationStatus in ['identified', 'uncertain'])
+        && a.confidence is int && a.confidence >= 0 && a.confidence <= 100
+        && isNonEmptyString(a.confidenceNote, 240)
+        && isValidCategory(a.biologicalCategory)
+        && isValidBoundingBox(a.boundingBox)
+        && isValidPhysical(a.physicalCharacteristics)
+        && isValidAdditionalInfo(a.additionalInfo);
+    }
+
+    function isStatusCountConsistent(status, count) {
+      return (status in ['no_animal', 'poor_quality'] && count == 0)
+        || (status == 'identified' && count == 1)
+        || (status == 'multiple_identified' && count >= 2)
+        || (status == 'uncertain' && count >= 1);
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserProfile(data) {
+      return data is map
+        && data.keys().hasAll([
+          'ownerId',
+          'displayName',
+          'savePhotosLocally',
+          'autoSaveHistory',
+          'confidenceThreshold',
+          'modelQuality',
+          'showBoundingBoxes',
+          'showConfidence',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'displayName',
+          'savePhotosLocally',
+          'autoSaveHistory',
+          'confidenceThreshold',
+          'modelQuality',
+          'showBoundingBoxes',
+          'showConfidence',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isNonEmptyString(data.displayName, 80)
+        && data.savePhotosLocally is bool
+        && data.autoSaveHistory is bool
+        && data.confidenceThreshold is number
+        && data.confidenceThreshold >= 0.3
+        && data.confidenceThreshold <= 0.9
+        && (data.modelQuality in ['fast', 'accurate'])
+        && data.showBoundingBoxes is bool
+        && data.showConfidence is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDetection(data) {
+      return data is map
+        && data.keys().hasAll([
+          'ownerId',
+          'status',
+          'summaryMessage',
+          'source',
+          'animalCount',
+          'primaryName',
+          'primaryCategory',
+          'primaryConfidence',
+          'hasLocalPhoto',
+          'animals',
+          'isSaved',
+          'userNotes',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'status',
+          'summaryMessage',
+          'source',
+          'animalCount',
+          'primaryName',
+          'primaryCategory',
+          'primaryConfidence',
+          'hasLocalPhoto',
+          'animals',
+          'isSaved',
+          'userNotes',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidStatus(data.status)
+        && isNonEmptyString(data.summaryMessage, 240)
+        && (data.source in ['upload', 'camera'])
+        && data.animalCount is int
+        && data.animalCount >= 0
+        && data.animalCount <= 15
+        && isNonEmptyString(data.primaryName, 120)
+        && isValidPrimaryCategory(data.primaryCategory)
+        && data.primaryConfidence is int
+        && data.primaryConfidence >= 0
+        && data.primaryConfidence <= 100
+        && data.hasLocalPhoto is bool
+        && data.animals is list
+        && data.animals.size() <= 15
+        && data.animals.size() == data.animalCount
+        && isStatusCountConsistent(data.status, data.animalCount)
+        && (data.animals.size() == 0 || isValidAnimal(data.animals[0]))
+        && data.isSaved is bool
+        && data.userNotes is string && data.userNotes.size() <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+    match /users/{userId} {
+      allow list: if false;
+
+      allow get: if isVerifiedOwner(userId)
+        && isValidId(userId);
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Update display name
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']) ||
+          // Action: Update detection & privacy preferences
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName',
+            'savePhotosLocally',
+            'autoSaveHistory',
+            'confidenceThreshold',
+            'modelQuality',
+            'showBoundingBoxes',
+            'showConfidence',
+            'updatedAt'
+          ])
+        );
+
+      allow delete: if isVerifiedOwner(userId)
+        && isValidId(userId);
+
+      match /detections/{detectionId} {
+        allow list: if isVerifiedOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow get: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(detectionId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(detectionId)
+          && isValidDetection(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(detectionId)
+          && existing().ownerId == request.auth.uid
+          && isValidDetection(incoming())
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Toggle saved bookmark (AI outcome stays permanently locked)
+            incoming().diff(existing()).affectedKeys().hasOnly(['isSaved', 'updatedAt']) ||
+            // Action: Update personal field notes and optional bookmark state
+            incoming().diff(existing()).affectedKeys().hasOnly(['isSaved', 'userNotes', 'updatedAt'])
+          );
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(detectionId)
+          && resource.data.ownerId == request.auth.uid;
+      }
+    }
+  }
+}

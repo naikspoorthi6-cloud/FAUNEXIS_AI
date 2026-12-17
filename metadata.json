@@ -1,0 +1,6 @@
+{
+  "name": "FAUNEXIS AI",
+  "description": "AI-powered animal detection, recognition, and biological classification through live camera scanning and detailed photograph analysis.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

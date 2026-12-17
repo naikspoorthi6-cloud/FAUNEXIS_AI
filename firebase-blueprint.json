@@ -1,0 +1,192 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private FAUNEXIS AI user preferences and display name. Strictly owner-accessible; no sensitive PII stored.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the profile owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name shown in settings.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "savePhotosLocally": {
+          "type": "boolean",
+          "description": "Whether captured or uploaded photos are stored in local browser storage alongside history records."
+        },
+        "autoSaveHistory": {
+          "type": "boolean",
+          "description": "Whether completed image analyses are automatically saved to history."
+        },
+        "confidenceThreshold": {
+          "type": "number",
+          "description": "Minimum live detection confidence threshold between 0.3 and 0.9."
+        },
+        "modelQuality": {
+          "type": "string",
+          "description": "On-device COCO-SSD backbone preference.",
+          "enum": ["fast", "accurate"]
+        },
+        "showBoundingBoxes": {
+          "type": "boolean",
+          "description": "Display bounding boxes on live camera and results overlays."
+        },
+        "showConfidence": {
+          "type": "boolean",
+          "description": "Display confidence percentages on detection labels."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "displayName",
+        "savePhotosLocally",
+        "autoSaveHistory",
+        "confidenceThreshold",
+        "modelQuality",
+        "showBoundingBoxes",
+        "showConfidence",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DetectionRecord": {
+      "title": "DetectionRecord",
+      "description": "Compact structured result of an animal identification session. Photos are kept locally in IndexedDB and never stored as base64 in Firestore.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the record owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "status": {
+          "type": "string",
+          "description": "Overall AI verification state.",
+          "enum": [
+            "no_animal",
+            "identified",
+            "multiple_identified",
+            "uncertain",
+            "poor_quality"
+          ]
+        },
+        "summaryMessage": {
+          "type": "string",
+          "description": "Human-readable verification outcome message.",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "source": {
+          "type": "string",
+          "description": "Origin of the analyzed image.",
+          "enum": ["upload", "camera"]
+        },
+        "animalCount": {
+          "type": "integer",
+          "description": "Count of distinct animals detected in the image (0 to 15)."
+        },
+        "primaryName": {
+          "type": "string",
+          "description": "Primary display title for the history card.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "primaryCategory": {
+          "type": "string",
+          "description": "Primary biological classification category.",
+          "enum": [
+            "Mammals",
+            "Birds",
+            "Reptiles",
+            "Amphibians",
+            "Fish",
+            "Invertebrates",
+            "Unknown",
+            "None"
+          ]
+        },
+        "primaryConfidence": {
+          "type": "integer",
+          "description": "Highest confidence percentage among detected animals (0 to 100)."
+        },
+        "hasLocalPhoto": {
+          "type": "boolean",
+          "description": "Indicates whether a compressed photograph was saved locally on the originating device."
+        },
+        "animals": {
+          "type": "array",
+          "description": "Bounded list (max 15) of detected animal objects stored as native Firestore maps."
+        },
+        "isSaved": {
+          "type": "boolean",
+          "description": "Whether the user bookmarked this identification record."
+        },
+        "userNotes": {
+          "type": "string",
+          "description": "Optional user field notes about this sighting.",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable server timestamp when the detection was saved."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when bookmark or notes were last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "status",
+        "summaryMessage",
+        "source",
+        "animalCount",
+        "primaryName",
+        "primaryCategory",
+        "primaryConfidence",
+        "hasLocalPhoto",
+        "animals",
+        "isSaved",
+        "userNotes",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Owner-private user settings and display profile."
+    },
+    "/users/{userId}/detections/{detectionId}": {
+      "schema": {
+        "$ref": "#/entities/DetectionRecord"
+      },
+      "description": "Owner-private animal detection history and saved field entries."
+    }
+  }
+}
