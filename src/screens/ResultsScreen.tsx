@@ -9,6 +9,7 @@ import {
   Home,
   MapPin,
   MinusCircle,
+  RefreshCw,
   ScanSearch,
   Trash2,
 } from 'lucide-react';
@@ -19,6 +20,7 @@ import { fetchConservationInfo } from '../lib/api';
 import { formatDetectionDateTime } from '../lib/formatters';
 import { SCHEMA_LIMITS } from '../lib/schemaLimits';
 import type {
+  AnalysisMeta,
   ConservationInfo,
   DetectionRecord,
   IdentifiedAnimal,
@@ -30,10 +32,12 @@ interface ResultsScreenProps {
   record: DetectionRecord;
   isPersisted: boolean;
   imageQualityNotes?: string | null;
+  analysisMeta?: AnalysisMeta | null;
   preferences: UserPreferences;
   saving: boolean;
   onBack: () => void;
   onGoHome: () => void;
+  onRetryCloud?: () => void;
   onAnalyzeAnother: () => void;
   onOpenConservation: () => void;
   onReportSighting: (draft: SightingDraft) => void;
@@ -81,10 +85,12 @@ export const ResultsScreen: React.FC<ResultsScreenProps> = ({
   record,
   isPersisted,
   imageQualityNotes,
+  analysisMeta,
   preferences,
   saving,
   onBack,
   onGoHome,
+  onRetryCloud,
   onAnalyzeAnother,
   onOpenConservation,
   onReportSighting,
@@ -102,6 +108,19 @@ export const ResultsScreen: React.FC<ResultsScreenProps> = ({
   const [conservationLoading, setConservationLoading] = useState(false);
   const [conservationError, setConservationError] = useState<string | null>(null);
   const [conservationRetryTick, setConservationRetryTick] = useState(0);
+  const [retryCooldownSec, setRetryCooldownSec] = useState(0);
+
+  useEffect(() => {
+    const retryAt = analysisMeta?.retryAtMs;
+    if (!retryAt || retryAt <= Date.now()) {
+      setRetryCooldownSec(0);
+      return;
+    }
+    const tick = () => setRetryCooldownSec(Math.max(0, Math.ceil((retryAt - Date.now()) / 1000)));
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [analysisMeta?.retryAtMs]);
 
   useEffect(() => {
     setSelectedIndex(0);
@@ -154,16 +173,31 @@ export const ResultsScreen: React.FC<ResultsScreenProps> = ({
   const isPositive =
     record.status === 'identified' || record.status === 'multiple_identified';
   const isUncertain = record.status === 'uncertain';
+  const isLocalFallback =
+    analysisMeta?.engine === 'local-fallback' ||
+    record.animals.some((a) => a.id.startsWith('local_animal_'));
+  const activeCandidates = activeAnimal
+    ? analysisMeta?.candidatesByAnimalId?.[activeAnimal.id] ?? []
+    : [];
 
   const statusMeta = isPositive
-    ? {
-        icon: CheckCircle2,
-        tone: 'text-[#166534] bg-[#ECFDF3] border-[#BBF7D0]',
-        headline:
-          record.animalCount > 1
-            ? `${record.animalCount} Animals Detected`
-            : 'Animal Detected',
-      }
+    ? isLocalFallback
+      ? {
+          icon: AlertTriangle,
+          tone: 'text-[#92400E] bg-[#FFFBEB] border-[#FDE68A]',
+          headline:
+            record.animalCount > 1
+              ? `${record.animalCount} On-Device Predictions (Unconfirmed)`
+              : 'On-Device Wildlife Prediction (Unconfirmed)',
+        }
+      : {
+          icon: CheckCircle2,
+          tone: 'text-[#166534] bg-[#ECFDF3] border-[#BBF7D0]',
+          headline:
+            record.animalCount > 1
+              ? `${record.animalCount} Animals Detected`
+              : 'Animal Detected',
+        }
     : isUncertain
       ? {
           icon: AlertTriangle,
@@ -220,7 +254,7 @@ export const ResultsScreen: React.FC<ResultsScreenProps> = ({
               type="button"
               onClick={() =>
                 onReportSighting({
-                  animalName: activeAnimal.commonName,
+                  animalName: activeAnimal.commonName.replace(/^Possible\s+/i, ''),
                   scientificName: activeAnimal.scientificName,
                   conservationStatus: conservationInfo?.statusCode ?? 'UNAVAILABLE',
                   isSensitive: Boolean(conservationInfo?.isSensitive),
@@ -276,10 +310,42 @@ export const ResultsScreen: React.FC<ResultsScreenProps> = ({
           <p className="mt-1.5 text-xs opacity-75 tabular-nums">
             {record.source === 'camera' ? 'Live camera capture' : 'Uploaded photograph'} ·{' '}
             {formatDetectionDateTime(record.createdAtMs)}
+            {isLocalFallback
+              ? ' · On-device wildlife estimate'
+              : analysisMeta?.cached
+                ? ' · Cached Cloud AI result'
+                : ' · Cloud AI prediction'}
             {isPersisted ? ` · ${record.storageScope === 'cloud' ? 'Synced to cloud' : 'Saved on device'}` : ' · Not yet saved'}
           </p>
         </div>
       </div>
+
+      {/* Transparent On-Device Fallback Notice */}
+      {isLocalFallback && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#FDE68A] bg-[#FFFBEB] px-4 py-3 text-xs leading-relaxed text-[#78350F]"
+        >
+          <p className="min-w-0 flex-1">
+            <strong className="font-semibold">
+              {analysisMeta?.model ? `${analysisMeta.model} (on-device):` : 'On-device wildlife model used:'}
+            </strong>{' '}
+            {analysisMeta?.fallbackReason || 'Cloud AI was temporarily unavailable.'}{' '}
+            On-device predictions are unconfirmed estimates — retry with Cloud AI for confirmation and full habitat, diet, and marking details.
+          </p>
+          {onRetryCloud && (
+            <button
+              type="button"
+              disabled={retryCooldownSec > 0}
+              onClick={onRetryCloud}
+              className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg border border-[#F59E0B]/40 bg-white px-3 py-1.5 text-xs font-semibold text-[#78350F] hover:bg-[#FEF3C7] disabled:opacity-55 tabular-nums whitespace-nowrap transition-colors"
+            >
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              {retryCooldownSec > 0 ? `Retry Cloud AI in ${retryCooldownSec}s` : 'Retry with Cloud AI'}
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Main Split: Photo + Multi-Animal Selector | Selected Animal Information */}
       <div className="grid grid-cols-1 gap-7 lg:grid-cols-12 items-start">
@@ -415,6 +481,11 @@ export const ResultsScreen: React.FC<ResultsScreenProps> = ({
                   {record.animals.length > 1
                     ? ` · Animal ${selectedIndex + 1} of ${record.animals.length}`
                     : ''}
+                  {activeAnimal.identificationStatus === 'uncertain'
+                    ? ' · Uncertain AI estimate'
+                    : isLocalFallback
+                      ? ' · On-device AI estimate (not confirmed)'
+                      : ' · Cloud AI prediction (unverified)'}
                 </p>
                 <h1 className="mt-1.5 font-display text-3xl font-semibold tracking-tight text-ink-900 text-balance sm:text-4xl">
                   {activeAnimal.commonName}
@@ -449,7 +520,9 @@ export const ResultsScreen: React.FC<ResultsScreenProps> = ({
                 {/* Confidence Block */}
                 <div className="mt-6 border-t border-line pt-5">
                   <div className="flex items-baseline justify-between gap-2">
-                    <span className="text-sm font-semibold text-ink-900">AI confidence</span>
+                    <span className="text-sm font-semibold text-ink-900">
+                      {isLocalFallback ? 'On-device confidence estimate' : 'AI confidence estimate'}
+                    </span>
                     <span className="font-mono text-lg font-medium text-ink-900 tabular-nums">
                       {activeAnimal.confidence}%
                     </span>
@@ -457,16 +530,72 @@ export const ResultsScreen: React.FC<ResultsScreenProps> = ({
                   <div className="mt-2">
                     <ConfidenceMeter
                       value={activeAnimal.confidence}
-                      uncertain={activeAnimal.identificationStatus === 'uncertain'}
+                      uncertain={activeAnimal.identificationStatus === 'uncertain' || isLocalFallback}
                     />
                   </div>
                   <p className="mt-2.5 text-xs leading-relaxed text-ink-700">
                     {activeAnimal.confidenceNote}
                   </p>
                   <p className="mt-1 text-xs text-ink-500">
-                    Confidence reflects visible cues in this photograph and is not a guarantee of correctness.
+                    AI predictions are estimates based on visible cues — not confirmed or expert-verified identifications.
                   </p>
                 </div>
+
+                {/* Top 3 Possible Species Candidates (shown for on-device predictions) */}
+                {activeCandidates.length > 0 && (
+                  <div
+                    className={`mt-5 rounded-xl border p-4 ${
+                      activeAnimal.identificationStatus === 'uncertain'
+                        ? 'border-[#FDE68A] bg-[#FFFBEB]/70'
+                        : 'border-line bg-forest-50/50'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h2 className="text-xs font-semibold text-ink-900">
+                        {activeAnimal.identificationStatus === 'uncertain'
+                          ? `Top ${activeCandidates.length} possible species`
+                          : `Closest on-device matches (top ${activeCandidates.length})`}
+                      </h2>
+                      {activeAnimal.identificationStatus === 'uncertain' && onRetryCloud && (
+                        <button
+                          type="button"
+                          disabled={retryCooldownSec > 0}
+                          onClick={onRetryCloud}
+                          className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-[#F59E0B]/40 bg-white px-2.5 py-1 text-xs font-semibold text-[#78350F] hover:bg-[#FEF3C7] disabled:opacity-55 tabular-nums whitespace-nowrap transition-colors"
+                        >
+                          <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                          {retryCooldownSec > 0 ? `Retry in ${retryCooldownSec}s` : 'Confirm with Cloud AI'}
+                        </button>
+                      )}
+                    </div>
+                    <ol className="mt-3 space-y-2.5">
+                      {activeCandidates.slice(0, 3).map((cand, idx) => (
+                        <li key={`${cand.scientificName}_${idx}`} className="space-y-1">
+                          <div className="flex items-baseline justify-between gap-3 text-xs">
+                            <div className="min-w-0 truncate">
+                              <span className="font-mono font-medium text-ink-500 mr-1.5">
+                                {idx + 1}.
+                              </span>
+                              <span className="font-semibold text-ink-900">{cand.commonName}</span>
+                              {cand.scientificName && (
+                                <span className="ml-1.5 italic text-ink-500">
+                                  {cand.scientificName}
+                                </span>
+                              )}
+                            </div>
+                            <span className="shrink-0 font-mono font-medium text-ink-900 tabular-nums">
+                              {cand.confidencePct}%
+                            </span>
+                          </div>
+                          <ConfidenceMeter
+                            value={cand.confidencePct}
+                            uncertain={idx > 0 || activeAnimal.identificationStatus === 'uncertain'}
+                          />
+                        </li>
+                      ))}
+                    </ol>
+                  </div>
+                )}
               </section>
 
               {/* B. Visible Physical Characteristics */}

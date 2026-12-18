@@ -4,7 +4,7 @@ import {
   AlertCircle,
   CheckCircle2,
   Clock,
-  ImageOff,
+  ExternalLink,
   ImagePlus,
   Loader2,
   LocateFixed,
@@ -16,13 +16,19 @@ import {
   Shield,
   ShieldCheck,
   Trash2,
+  Upload,
   X,
   XCircle,
 } from 'lucide-react';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { SightingPhoto } from '../components/SightingPhoto';
 import { LocationPickerMap, SightingsMap } from '../components/SightingsMap';
 import { fetchConservationInfo, searchGeneralLocation } from '../lib/api';
-import { formatFirestoreUserError } from '../lib/firebase';
+import {
+  FIREBASE_STORAGE_CONSOLE_URL,
+  FIREBASE_STORAGE_RULES_CONSOLE_URL,
+  formatFirestoreUserError,
+} from '../lib/firebase';
 import {
   formatIsoDate,
   getConservationTone,
@@ -32,17 +38,20 @@ import { prepareImageFile } from '../lib/imageUtils';
 import {
   CONSERVATION_STATUS_META,
   getTodayIsoDate,
-  isSafeImageDisplayUrl,
   isSensitiveConservationStatus,
   SCHEMA_LIMITS,
 } from '../lib/schemaLimits';
 import {
+  attachSightingPhoto,
   createSightingReport,
   deleteSightingReport,
   listAllSightingsForAdmin,
   listApprovedSightings,
   moderateSighting,
+  recoverLocalSightingPhotos,
+  retrySightingPhotoUpload,
   updatePendingSighting,
+  type StorageUploadError,
 } from '../lib/sightingsService';
 import type {
   ConservationInfo,
@@ -64,7 +73,35 @@ interface SightingsScreenProps {
   loadingMine: boolean;
   onClearDraft: () => void;
   onSignIn: () => void;
-  onMySightingsChange: (next: SightingReport[]) => void;
+  onMySightingsChange: React.Dispatch<React.SetStateAction<SightingReport[]>>;
+}
+
+interface InlinePhotoError {
+  message: string;
+  detail?: string;
+  actionUrl?: string;
+  actionLabel?: string;
+}
+
+function toInlinePhotoError(err: StorageUploadError | null | undefined, fallback: string): InlinePhotoError {
+  if (!err) return { message: fallback };
+  let actionUrl: string | undefined;
+  let actionLabel: string | undefined;
+  if (err.setupRequired) {
+    if (err.setupTarget === 'rules') {
+      actionUrl = FIREBASE_STORAGE_RULES_CONSOLE_URL;
+      actionLabel = 'Open Storage Rules';
+    } else {
+      actionUrl = FIREBASE_STORAGE_CONSOLE_URL;
+      actionLabel = 'Open Firebase Storage';
+    }
+  }
+  return {
+    message: err.message || fallback,
+    detail: err.detail,
+    actionUrl,
+    actionLabel,
+  };
 }
 
 export const SightingsScreen: React.FC<SightingsScreenProps> = ({
@@ -85,13 +122,20 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
   const [adminList, setAdminList] = useState<SightingReport[]>([]);
   const [loadingAdmin, setLoadingAdmin] = useState(false);
   const [adminFilter, setAdminFilter] = useState<'all' | SightingModerationStatus>('pending');
-  const [banner, setBanner] = useState<{ tone: 'success' | 'error' | 'info'; text: string } | null>(
-    null,
-  );
-  const [brokenPhotos, setBrokenPhotos] = useState<Record<string, boolean>>({});
+  const [banner, setBanner] = useState<{
+    tone: 'success' | 'error' | 'info';
+    text: string;
+    detail?: string;
+    actionUrl?: string;
+    actionLabel?: string;
+  } | null>(null);
 
   // Report form state
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const editFileInputRef = useRef<HTMLInputElement | null>(null);
+  const repairFileInputRef = useRef<HTMLInputElement | null>(null);
+  const repairTargetRef = useRef<SightingReport | null>(null);
+  const recoveryAttemptedKeyRef = useRef<string | null>(null);
   const [animalName, setAnimalName] = useState('');
   const [scientificName, setScientificName] = useState('');
   const [sightingDate, setSightingDate] = useState(getTodayIsoDate());
@@ -111,6 +155,12 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
   const [locationError, setLocationError] = useState<string | null>(null);
   const [locatingGps, setLocatingGps] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [submitProgress, setSubmitProgress] = useState<number | null>(null);
+
+  // Per-sighting photo retry / repair upload state & exact inline errors
+  const [photoBusyId, setPhotoBusyId] = useState<string | null>(null);
+  const [photoBusyStage, setPhotoBusyStage] = useState<'uploading' | 'saving' | null>(null);
+  const [photoErrors, setPhotoErrors] = useState<Record<string, InlinePhotoError>>({});
 
   // Edit pending sighting state
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -119,6 +169,8 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
   const [editDate, setEditDate] = useState('');
   const [editDescription, setEditDescription] = useState('');
   const [editSensitive, setEditSensitive] = useState(false);
+  const [editPhotoDataUrl, setEditPhotoDataUrl] = useState<string | null>(null);
+  const [editThumbDataUrl, setEditThumbDataUrl] = useState<string | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
 
   // Moderation notes per sighting
@@ -186,6 +238,61 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
       void loadAdminQueue();
     }
   }, [isAdmin, tab]);
+
+  // Silently retry uploading pending sighting photographs still stored locally once per session
+  const pendingLocalPhotoIds = mySightings
+    .filter((s) => !s.photoUrl && Boolean(s.localPhotoDataUrl) && s.moderationStatus === 'pending')
+    .map((s) => s.id)
+    .sort()
+    .join(',');
+
+  useEffect(() => {
+    if (!isVerified || !user || !pendingLocalPhotoIds) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    const key = `${user.uid}:${pendingLocalPhotoIds}`;
+    if (recoveryAttemptedKeyRef.current === key) return;
+    recoveryAttemptedKeyRef.current = key;
+
+    let cancelled = false;
+    const candidateIds = pendingLocalPhotoIds.split(',').filter(Boolean);
+    void recoverLocalSightingPhotos({ user, sightings: mySightings }).then(
+      ({ recovered, lastError }) => {
+        if (cancelled) return;
+        const recoveredIds = new Set(recovered.map((r) => r.id));
+        if (recovered.length > 0) {
+          const byId = new Map(recovered.map((r) => [r.id, r]));
+          onMySightingsChange((prev) => prev.map((s) => byId.get(s.id) ?? s));
+          setAdminList((prev) => prev.map((s) => byId.get(s.id) ?? s));
+          setPhotoErrors((prev) => {
+            const next = { ...prev };
+            for (const id of recoveredIds) delete next[id];
+            return next;
+          });
+          setBanner({
+            tone: 'success',
+            text: `Recovered and uploaded ${recovered.length} saved sighting ${recovered.length === 1 ? 'photograph' : 'photographs'} to Firebase Storage.`,
+          });
+        }
+        if (lastError) {
+          const inline = toInlinePhotoError(
+            lastError,
+            'Could not upload the photograph to Firebase Storage.',
+          );
+          const remainingIds = candidateIds.filter((id) => !recoveredIds.has(id));
+          if (remainingIds.length > 0) {
+            setPhotoErrors((prev) => {
+              const next = { ...prev };
+              for (const id of remainingIds) next[id] = inline;
+              return next;
+            });
+          }
+        }
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [isVerified, user, pendingLocalPhotoIds]);
 
   const handlePhotoChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -297,9 +404,17 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
     setLocationError(null);
   };
 
+  const applyUpdatedSighting = (updated: SightingReport, prevStatus?: SightingModerationStatus) => {
+    onMySightingsChange((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    setAdminList((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    if (updated.moderationStatus === 'approved' || prevStatus === 'approved') {
+      void loadApproved();
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user || !user.emailVerified) return;
+    if (submitting || !user || !user.emailVerified) return;
     if (pickedLat === null || pickedLng === null) {
       setBanner({
         tone: 'error',
@@ -307,10 +422,12 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
       });
       return;
     }
+    const hadPhoto = Boolean(photoDataUrl);
     setSubmitting(true);
+    setSubmitProgress(hadPhoto ? 0 : null);
     setBanner(null);
     try {
-      const { report, photoUploadedToCloud } = await createSightingReport({
+      const { report, photoUploadedToCloud, photoUploadError } = await createSightingReport({
         user,
         input: {
           animalName,
@@ -325,25 +442,189 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
         },
         imageDataUrl: photoDataUrl,
         thumbnailDataUrl: thumbDataUrl,
+        onUploadProgress: (pct) => setSubmitProgress(pct),
       });
-      onMySightingsChange([report, ...mySightings]);
+      onMySightingsChange((prev) => [report, ...prev]);
       resetReportForm();
       setTab('mine');
-      const photoNote =
-        photoDataUrl && !photoUploadedToCloud
-          ? ' Your photograph was saved on this device, but could not upload to Firebase Storage (enable Storage rules in Firebase Console to share photos with other users).'
-          : '';
       const privacyNote = report.locationObfuscated
         ? ' Exact coordinates were hidden behind an approximate 15 km protected region.'
         : '';
-      setBanner({
-        tone: 'success',
-        text: `Sighting submitted and marked Pending review.${privacyNote}${photoNote}`,
-      });
+      if (hadPhoto && !photoUploadedToCloud) {
+        const inline = toInlinePhotoError(
+          photoUploadError,
+          'Your photograph could not be uploaded to Firebase Storage.',
+        );
+        setPhotoErrors((prev) => ({ ...prev, [report.id]: inline }));
+        setBanner({
+          tone: 'error',
+          text: `Sighting saved and marked Pending review, and your photograph was kept safely on this device.${privacyNote} ${inline.message}`,
+          detail: inline.detail,
+          actionUrl: inline.actionUrl,
+          actionLabel: inline.actionLabel,
+        });
+      } else {
+        setBanner({
+          tone: 'success',
+          text: `Sighting submitted${hadPhoto ? ' with photograph' : ''} and marked Pending review.${privacyNote}`,
+        });
+      }
     } catch (err) {
       setBanner({ tone: 'error', text: formatFirestoreUserError(err) });
     } finally {
       setSubmitting(false);
+      setSubmitProgress(null);
+    }
+  };
+
+  const handleRetryPhoto = async (item: SightingReport) => {
+    if (photoBusyId) return;
+    if (!user || !user.emailVerified) {
+      const msg = 'Sign in with a verified Google account before retrying this upload.';
+      setPhotoErrors((prev) => ({ ...prev, [item.id]: { message: msg } }));
+      setBanner({ tone: 'error', text: msg });
+      return;
+    }
+    setPhotoBusyId(item.id);
+    setPhotoBusyStage('uploading');
+    setPhotoErrors((prev) => {
+      const next = { ...prev };
+      delete next[item.id];
+      return next;
+    });
+    setBanner(null);
+    try {
+      const res = await retrySightingPhotoUpload({
+        user,
+        sighting: item,
+        isAdmin,
+        onProgress: (pct) => setPhotoBusyStage(pct >= 100 ? 'saving' : 'uploading'),
+      });
+      if (res.uploaded && res.updated) {
+        applyUpdatedSighting(res.updated, item.moderationStatus);
+        setPhotoErrors((prev) => {
+          const next = { ...prev };
+          delete next[item.id];
+          return next;
+        });
+        setBanner({
+          tone: 'success',
+          text: res.requeuedForReview
+            ? 'Photograph uploaded to Firebase Storage. Your sighting was returned to Pending review so a moderator can verify the photo.'
+            : 'Photograph uploaded to Firebase Storage and linked to this sighting.',
+        });
+      } else {
+        const inline = toInlinePhotoError(
+          res.error,
+          'Could not upload the photograph. It remains saved on this device.',
+        );
+        setPhotoErrors((prev) => ({ ...prev, [item.id]: inline }));
+        setBanner({
+          tone: 'error',
+          text: inline.message,
+          detail: inline.detail,
+          actionUrl: inline.actionUrl,
+          actionLabel: inline.actionLabel,
+        });
+      }
+    } catch (err) {
+      const msg = formatFirestoreUserError(err);
+      setPhotoErrors((prev) => ({ ...prev, [item.id]: { message: msg } }));
+      setBanner({ tone: 'error', text: msg });
+    } finally {
+      setPhotoBusyId(null);
+      setPhotoBusyStage(null);
+    }
+  };
+
+  const triggerRepairPhotoPicker = (item: SightingReport) => {
+    if (!user || !user.emailVerified || photoBusyId) return;
+    repairTargetRef.current = item;
+    repairFileInputRef.current?.click();
+  };
+
+  const handleRepairFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    const target = repairTargetRef.current;
+    repairTargetRef.current = null;
+    if (repairFileInputRef.current) repairFileInputRef.current.value = '';
+    if (!file || !target || !user || !user.emailVerified) return;
+
+    setPhotoBusyId(target.id);
+    setPhotoBusyStage('uploading');
+    setPhotoErrors((prev) => {
+      const next = { ...prev };
+      delete next[target.id];
+      return next;
+    });
+    setBanner(null);
+    try {
+      const prepared = await prepareImageFile(file);
+      const res = await attachSightingPhoto({
+        user,
+        sighting: target,
+        imageDataUrl: prepared.dataUrl,
+        thumbnailDataUrl: prepared.thumbnailDataUrl,
+        isAdmin,
+        onProgress: (pct) => setPhotoBusyStage(pct >= 100 ? 'saving' : 'uploading'),
+        force: true,
+      });
+      if (res.updated) {
+        applyUpdatedSighting(res.updated, target.moderationStatus);
+      }
+      if (res.uploaded) {
+        setPhotoErrors((prev) => {
+          const next = { ...prev };
+          delete next[target.id];
+          return next;
+        });
+        setBanner({
+          tone: 'success',
+          text: res.requeuedForReview
+            ? 'Photograph uploaded to Firebase Storage. Your sighting was returned to Pending review so a moderator can verify the photo.'
+            : 'Photograph uploaded to Firebase Storage and saved to this sighting.',
+        });
+      } else {
+        const inline = toInlinePhotoError(
+          res.error,
+          'Could not upload to Firebase Storage yet.',
+        );
+        setPhotoErrors((prev) => ({ ...prev, [target.id]: inline }));
+        setBanner({
+          tone: 'error',
+          text: `Photograph kept on this device. ${inline.message}`,
+          detail: inline.detail,
+          actionUrl: inline.actionUrl,
+          actionLabel: inline.actionLabel,
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? formatFirestoreUserError(err) : 'Could not load that photograph.';
+      setPhotoErrors((prev) => ({ ...prev, [target.id]: { message: msg } }));
+      setBanner({
+        tone: 'error',
+        text: msg,
+      });
+    } finally {
+      setPhotoBusyId(null);
+      setPhotoBusyStage(null);
+    }
+  };
+
+  const handleEditPhotoChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (editFileInputRef.current) editFileInputRef.current.value = '';
+    if (!file) return;
+    setBanner(null);
+    try {
+      const prepared = await prepareImageFile(file);
+      setEditPhotoDataUrl(prepared.dataUrl);
+      setEditThumbDataUrl(prepared.thumbnailDataUrl);
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Could not load that image.',
+      });
     }
   };
 
@@ -354,23 +635,58 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
     setEditDate(item.sightingDate);
     setEditDescription(item.description);
     setEditSensitive(item.isSensitive);
+    setEditPhotoDataUrl(null);
+    setEditThumbDataUrl(null);
   };
 
   const handleSaveEdit = async (item: SightingReport) => {
+    if (!user || !user.emailVerified) return;
     setSavingEdit(true);
     setBanner(null);
     try {
-      const updated = await updatePendingSighting(item, {
-        animalName: editAnimalName,
-        scientificName: item.scientificName,
-        sightingDate: editDate,
-        generalLocation: editLocation,
-        description: editDescription,
-        isSensitive: editSensitive,
-      });
-      onMySightingsChange(mySightings.map((s) => (s.id === updated.id ? updated : s)));
+      const { report: updated, photoUploadError } = await updatePendingSighting(
+        item,
+        {
+          animalName: editAnimalName,
+          scientificName: item.scientificName,
+          sightingDate: editDate,
+          generalLocation: editLocation,
+          description: editDescription,
+          isSensitive: editSensitive,
+        },
+        editPhotoDataUrl
+          ? {
+              user,
+              imageDataUrl: editPhotoDataUrl,
+              thumbnailDataUrl: editThumbDataUrl,
+            }
+          : undefined,
+      );
+      applyUpdatedSighting(updated, item.moderationStatus);
       setEditingId(null);
-      setBanner({ tone: 'success', text: 'Pending sighting updated.' });
+      setEditPhotoDataUrl(null);
+      setEditThumbDataUrl(null);
+      if (photoUploadError) {
+        const inline = toInlinePhotoError(
+          photoUploadError,
+          'Could not upload to Firebase Storage yet.',
+        );
+        setPhotoErrors((prev) => ({ ...prev, [updated.id]: inline }));
+        setBanner({
+          tone: 'error',
+          text: `Pending sighting details saved, and the new photograph was kept on this device. ${inline.message}`,
+          detail: inline.detail,
+          actionUrl: inline.actionUrl,
+          actionLabel: inline.actionLabel,
+        });
+      } else {
+        setPhotoErrors((prev) => {
+          const next = { ...prev };
+          delete next[updated.id];
+          return next;
+        });
+        setBanner({ tone: 'success', text: 'Pending sighting updated.' });
+      }
     } catch (err) {
       setBanner({ tone: 'error', text: formatFirestoreUserError(err) });
     } finally {
@@ -391,7 +707,7 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
         forceSensitive: Boolean(modProtect[item.id]) || item.isSensitive,
       });
       setAdminList((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
-      onMySightingsChange(mySightings.map((s) => (s.id === updated.id ? updated : s)));
+      onMySightingsChange((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
       await loadApproved();
       setBanner({
         tone: 'success',
@@ -410,7 +726,7 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
     setBanner(null);
     try {
       await deleteSightingReport(deleteTarget);
-      onMySightingsChange(mySightings.filter((s) => s.id !== deleteTarget.id));
+      onMySightingsChange((prev) => prev.filter((s) => s.id !== deleteTarget.id));
       setAdminList((prev) => prev.filter((s) => s.id !== deleteTarget.id));
       setApproved((prev) => prev.filter((s) => s.id !== deleteTarget.id));
       setBanner({ tone: 'success', text: 'Sighting report deleted.' });
@@ -420,15 +736,6 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
       setDeleting(false);
       setDeleteTarget(null);
     }
-  };
-
-  const resolvePhoto = (item: SightingReport): string | null => {
-    if (brokenPhotos[item.id]) return null;
-    if (item.photoUrl && isSafeImageDisplayUrl(item.photoUrl)) return item.photoUrl;
-    if (item.localPhotoDataUrl && isSafeImageDisplayUrl(item.localPhotoDataUrl)) {
-      return item.localPhotoDataUrl;
-    }
-    return null;
   };
 
   const pendingAdminCount = adminList.filter((s) => s.moderationStatus === 'pending').length;
@@ -507,6 +814,14 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
         })}
       </div>
 
+      <input
+        ref={repairFileInputRef}
+        type="file"
+        accept="image/jpeg,image/png,image/webp"
+        onChange={(e) => void handleRepairFileChange(e)}
+        className="sr-only"
+      />
+
       {banner && (
         <div
           role={banner.tone === 'error' ? 'alert' : 'status'}
@@ -524,7 +839,23 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
             ) : (
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
             )}
-            <p>{banner.text}</p>
+            <div className="space-y-1.5 min-w-0">
+              <p>{banner.text}</p>
+              {banner.detail && (
+                <p className="font-mono text-[11px] opacity-85 break-all">{banner.detail}</p>
+              )}
+              {banner.actionUrl && banner.actionLabel && (
+                <a
+                  href={banner.actionUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-semibold underline underline-offset-2 hover:opacity-80"
+                >
+                  {banner.actionLabel}
+                  <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                </a>
+              )}
+            </div>
           </div>
           <button
             type="button"
@@ -849,7 +1180,11 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
                   className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-forest-800 px-6 py-2.5 text-sm font-semibold text-white hover:bg-forest-900 disabled:opacity-50 whitespace-nowrap transition-colors"
                 >
                   {submitting && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
-                  {submitting ? 'Submitting…' : 'Submit sighting'}
+                  {submitting
+                    ? submitProgress !== null && submitProgress < 100
+                      ? 'Uploading photo…'
+                      : 'Submitting…'
+                    : 'Submit sighting'}
                 </button>
               </div>
             </form>
@@ -898,32 +1233,26 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
             <div className="space-y-4">
               {mySightings.map((item) => {
                 const mod = getModerationMeta(item.moderationStatus);
-                const photo = resolvePhoto(item);
                 const isEditing = editingId === item.id;
+                const isPhotoBusy = photoBusyId === item.id;
                 const lockedSensitive = isSensitiveConservationStatus(item.conservationStatus);
+                const canAttachMissingPhoto =
+                  !item.photoUrl &&
+                  (item.moderationStatus === 'pending' || item.moderationStatus === 'approved');
                 return (
                   <article
                     key={item.id}
                     className="rounded-2xl border border-line bg-white p-5 sm:p-6"
                   >
                     <div className="flex flex-col gap-4 sm:flex-row">
-                      <div className="h-32 w-full sm:w-44 shrink-0 overflow-hidden rounded-xl bg-forest-100/70">
-                        {photo ? (
-                          <img
-                            src={photo}
-                            alt={item.animalName}
-                            referrerPolicy="no-referrer"
-                            onError={() =>
-                              setBrokenPhotos((prev) => ({ ...prev, [item.id]: true }))
-                            }
-                            className="h-full w-full object-cover"
-                          />
-                        ) : (
-                          <div className="flex h-full w-full items-center justify-center text-ink-400">
-                            <ImageOff className="h-5 w-5" aria-hidden="true" />
-                          </div>
-                        )}
-                      </div>
+                      <SightingPhoto
+                        photoUrl={item.photoUrl}
+                        localPhotoDataUrl={item.localPhotoDataUrl}
+                        alt={item.animalName}
+                        className="h-32 w-full sm:w-44 shrink-0 rounded-xl"
+                        emptyLabel={item.hasLocalPhoto ? 'Photo not uploaded yet' : 'No photo attached'}
+                        showRetryOnError
+                      />
 
                       <div className="min-w-0 flex-1 space-y-2.5">
                         <div className="flex flex-wrap items-start justify-between gap-2">
@@ -971,6 +1300,97 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
                           </div>
                         )}
 
+                        {canAttachMissingPhoto && !isEditing && (
+                          <div className="space-y-2 rounded-xl border border-[#FDE68A] bg-[#FFFBEB]/80 px-3.5 py-2.5 text-xs text-[#78350F]">
+                            <div className="flex flex-wrap items-center justify-between gap-2.5">
+                              <span>
+                                {item.localPhotoDataUrl
+                                  ? 'Saved on this device only — not yet uploaded to Firebase Storage.'
+                                  : item.hasLocalPhoto
+                                    ? 'Original photograph is not stored on this device and was not uploaded to cloud storage.'
+                                    : 'No photograph is attached to this sighting.'}
+                                {item.moderationStatus === 'approved' && !isAdmin
+                                  ? ' Uploading a photo will return this sighting to Pending review.'
+                                  : ''}
+                              </span>
+                              <div className="flex flex-wrap items-center gap-2">
+                                {item.localPhotoDataUrl && (
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(photoBusyId)}
+                                    onClick={() => void handleRetryPhoto(item)}
+                                    className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg bg-[#78350F] px-3 py-1 text-xs font-semibold text-white hover:bg-[#5C280B] disabled:opacity-50 whitespace-nowrap"
+                                  >
+                                    {isPhotoBusy ? (
+                                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                                    ) : (
+                                      <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                                    )}
+                                    {isPhotoBusy
+                                      ? photoBusyStage === 'saving'
+                                        ? 'Saving…'
+                                        : 'Uploading…'
+                                      : 'Retry upload'}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={Boolean(photoBusyId)}
+                                  onClick={() => triggerRepairPhotoPicker(item)}
+                                  className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-[#F59E0B]/50 bg-white px-3 py-1 text-xs font-semibold text-[#78350F] hover:bg-[#FEF3C7] disabled:opacity-50 whitespace-nowrap"
+                                >
+                                  <ImagePlus className="h-3.5 w-3.5" aria-hidden="true" />
+                                  {item.localPhotoDataUrl
+                                    ? 'Replace photo'
+                                    : item.hasLocalPhoto
+                                      ? 'Re-upload photo'
+                                      : 'Upload photo'}
+                                </button>
+                              </div>
+                            </div>
+                            {photoErrors[item.id] && (
+                              <div
+                                role="alert"
+                                className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-[11px] leading-relaxed text-[#7F1D1D] space-y-1"
+                              >
+                                <p className="flex items-start gap-1.5">
+                                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                                  <span>{photoErrors[item.id].message}</span>
+                                </p>
+                                {photoErrors[item.id].detail && (
+                                  <p className="pl-5 font-mono text-[10px] opacity-85 break-all">
+                                    {photoErrors[item.id].detail}
+                                  </p>
+                                )}
+                                {photoErrors[item.id].actionUrl && photoErrors[item.id].actionLabel && (
+                                  <div className="pl-5 pt-0.5 flex flex-wrap items-center gap-3">
+                                    <a
+                                      href={photoErrors[item.id].actionUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 font-semibold underline underline-offset-2 hover:opacity-80"
+                                    >
+                                      {photoErrors[item.id].actionLabel}
+                                      <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                                    </a>
+                                    {photoErrors[item.id].actionUrl === FIREBASE_STORAGE_CONSOLE_URL && (
+                                      <a
+                                        href={FIREBASE_STORAGE_RULES_CONSOLE_URL}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="inline-flex items-center gap-1 font-semibold underline underline-offset-2 hover:opacity-80"
+                                      >
+                                        Open Storage Rules
+                                        <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                                      </a>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
                         {item.moderationStatus === 'pending' && !isEditing && (
                           <div className="flex flex-wrap items-center gap-2 pt-1">
                             <button
@@ -994,6 +1414,44 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
 
                         {isEditing && (
                           <div className="mt-3 space-y-3 rounded-xl border border-line bg-forest-50/60 p-4">
+                            <input
+                              ref={editFileInputRef}
+                              type="file"
+                              accept="image/jpeg,image/png,image/webp"
+                              onChange={(e) => void handleEditPhotoChange(e)}
+                              className="sr-only"
+                            />
+                            <div className="flex flex-wrap items-center gap-3">
+                              {editPhotoDataUrl && (
+                                <img
+                                  src={editPhotoDataUrl}
+                                  alt="New sighting photo preview"
+                                  className="h-14 w-20 rounded-lg border border-line object-cover"
+                                />
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => editFileInputRef.current?.click()}
+                                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-line bg-white px-3 py-1.5 text-xs font-semibold text-ink-900 hover:bg-forest-50"
+                              >
+                                <ImagePlus className="h-3.5 w-3.5" aria-hidden="true" />
+                                {editPhotoDataUrl || item.photoUrl || item.localPhotoDataUrl
+                                  ? 'Change photograph'
+                                  : 'Add photograph'}
+                              </button>
+                              {editPhotoDataUrl && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditPhotoDataUrl(null);
+                                    setEditThumbDataUrl(null);
+                                  }}
+                                  className="text-xs font-medium text-ink-500 hover:text-ink-900"
+                                >
+                                  Keep existing
+                                </button>
+                              )}
+                            </div>
                             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                               <input
                                 type="text"
@@ -1049,7 +1507,11 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
                               </button>
                               <button
                                 type="button"
-                                onClick={() => setEditingId(null)}
+                                onClick={() => {
+                                  setEditingId(null);
+                                  setEditPhotoDataUrl(null);
+                                  setEditThumbDataUrl(null);
+                                }}
                                 className="min-h-[36px] rounded-lg border border-line bg-white px-3.5 py-1.5 text-xs font-medium text-ink-700 hover:bg-forest-50"
                               >
                                 Cancel
@@ -1114,8 +1576,8 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
             <div className="space-y-4">
               {visibleAdminList.map((item) => {
                 const mod = getModerationMeta(item.moderationStatus);
-                const photo = resolvePhoto(item);
                 const busy = modBusyId === item.id;
+                const isPhotoBusy = photoBusyId === item.id;
                 const locked = item.isSensitive || isSensitiveConservationStatus(item.conservationStatus);
                 return (
                   <article
@@ -1123,23 +1585,14 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
                     className="rounded-2xl border border-line bg-white p-5 sm:p-6 space-y-4"
                   >
                     <div className="flex flex-col gap-4 sm:flex-row">
-                      <div className="h-36 w-full sm:w-48 shrink-0 overflow-hidden rounded-xl bg-forest-100/70">
-                        {photo ? (
-                          <img
-                            src={photo}
-                            alt={item.animalName}
-                            referrerPolicy="no-referrer"
-                            onError={() =>
-                              setBrokenPhotos((prev) => ({ ...prev, [item.id]: true }))
-                            }
-                            className="h-full w-full object-cover"
-                          />
-                        ) : (
-                          <div className="flex h-full w-full items-center justify-center text-ink-400">
-                            <ImageOff className="h-5 w-5" aria-hidden="true" />
-                          </div>
-                        )}
-                      </div>
+                      <SightingPhoto
+                        photoUrl={item.photoUrl}
+                        localPhotoDataUrl={item.localPhotoDataUrl}
+                        alt={item.animalName}
+                        className="h-36 w-full sm:w-48 shrink-0 rounded-xl"
+                        emptyLabel={item.hasLocalPhoto ? 'Photo not uploaded' : 'No photo attached'}
+                        showRetryOnError
+                      />
                       <div className="min-w-0 flex-1 space-y-2">
                         <div className="flex flex-wrap items-start justify-between gap-2">
                           <div>
@@ -1168,6 +1621,74 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
                         </p>
                         {item.description && (
                           <p className="text-sm leading-relaxed text-ink-700">{item.description}</p>
+                        )}
+                        {!item.photoUrl && (
+                          <div className="space-y-2 pt-1 text-xs text-[#78350F]">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span>
+                                {item.hasLocalPhoto
+                                  ? "Reporter's photograph was saved locally only and has not uploaded to Firebase Storage."
+                                  : 'No shared photograph is linked to this sighting.'}
+                              </span>
+                              {item.localPhotoDataUrl && (
+                                <button
+                                  type="button"
+                                  disabled={Boolean(photoBusyId)}
+                                  onClick={() => void handleRetryPhoto(item)}
+                                  className="inline-flex min-h-[30px] items-center gap-1 rounded-lg bg-[#78350F] px-2.5 py-1 text-xs font-semibold text-white hover:bg-[#5C280B] disabled:opacity-50"
+                                >
+                                  {isPhotoBusy ? (
+                                    <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                                  ) : (
+                                    <Upload className="h-3 w-3" aria-hidden="true" />
+                                  )}
+                                  {isPhotoBusy
+                                    ? photoBusyStage === 'saving'
+                                      ? 'Saving…'
+                                      : 'Uploading…'
+                                    : 'Retry upload'}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={Boolean(photoBusyId)}
+                                onClick={() => triggerRepairPhotoPicker(item)}
+                                className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-line bg-white px-2.5 py-1 text-xs font-semibold text-ink-900 hover:bg-forest-50 disabled:opacity-50"
+                              >
+                                <ImagePlus className="h-3 w-3" aria-hidden="true" />
+                                {isPhotoBusy ? 'Uploading…' : 'Attach photo'}
+                              </button>
+                            </div>
+                            {photoErrors[item.id] && (
+                              <div
+                                role="alert"
+                                className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-[11px] leading-relaxed text-[#7F1D1D] space-y-1"
+                              >
+                                <p className="flex items-start gap-1.5">
+                                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                                  <span>{photoErrors[item.id].message}</span>
+                                </p>
+                                {photoErrors[item.id].detail && (
+                                  <p className="pl-5 font-mono text-[10px] opacity-85 break-all">
+                                    {photoErrors[item.id].detail}
+                                  </p>
+                                )}
+                                {photoErrors[item.id].actionUrl && photoErrors[item.id].actionLabel && (
+                                  <div className="pl-5 pt-0.5">
+                                    <a
+                                      href={photoErrors[item.id].actionUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 font-semibold underline underline-offset-2 hover:opacity-80"
+                                    >
+                                      {photoErrors[item.id].actionLabel}
+                                      <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                                    </a>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
                         )}
                       </div>
                     </div>

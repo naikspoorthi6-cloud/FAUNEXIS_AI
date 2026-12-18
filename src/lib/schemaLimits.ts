@@ -49,7 +49,7 @@ export const SCHEMA_LIMITS = {
   sightingAnimalNameMaxLength: 100,
   sightingLocationMaxLength: 140,
   sightingDescriptionMaxLength: 800,
-  sightingPhotoUrlMaxLength: 600,
+  sightingPhotoUrlMaxLength: 1000,
   sightingModerationNoteMaxLength: 400,
   standardUncertaintyKm: 2,
   sensitiveUncertaintyKm: 15,
@@ -165,6 +165,28 @@ export function isSafeImageDisplayUrl(value: unknown): value is string {
     return true;
   }
   return isSafeHttpsUrl(value);
+}
+
+const SIGHTING_STORAGE_URL_RE =
+  /^https:\/\/firebasestorage\.googleapis\.com\/v0\/b\/confident-monolith-9f6vf\.(firebasestorage\.app|appspot\.com)\/o\/sightings%2F[a-zA-Z0-9_%.\-/?=&]+$/;
+
+export function isSafeSightingPhotoUrl(
+  value: unknown,
+  expectedOwnerUid?: string,
+  expectedSightingId?: string,
+): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > SCHEMA_LIMITS.sightingPhotoUrlMaxLength) {
+    return false;
+  }
+  if (!SIGHTING_STORAGE_URL_RE.test(value)) return false;
+  if (expectedOwnerUid && expectedSightingId) {
+    const encodedPrefix = `/o/sightings%2F${encodeURIComponent(expectedOwnerUid)}%2F${encodeURIComponent(expectedSightingId)}.`;
+    const idx = value.indexOf(encodedPrefix);
+    if (idx === -1) return false;
+    const suffix = value.slice(idx + encodedPrefix.length);
+    return /^(jpg|jpeg|png|webp)\?[a-zA-Z0-9_%.\-&=]+$/.test(suffix);
+  }
+  return true;
 }
 
 /**

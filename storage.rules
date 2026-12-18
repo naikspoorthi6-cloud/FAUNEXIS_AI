@@ -1,0 +1,81 @@
+rules_version = '2';
+
+// FAUNEXIS AI — Firebase Cloud Storage Security Rules
+//
+// Deploy via Firebase Console -> Storage -> Rules, or:
+//   firebase deploy --only storage
+//
+// Note on named Firestore databases:
+// Firebase Storage cross-service rules (firestore.get / firestore.exists) only support
+// the "(default)" Firestore database, while this app uses the named database
+// "ai-studio-f82c419d-8328-49c5-8b8e-f1f5c3477a95". Therefore:
+//   1. Bucket listing is permanently disabled (allow list: if false).
+//   2. Direct object metadata/read access is restricted to the verified uploader and admin.
+//   3. After uploading, the uploader retrieves a Firebase Storage tokenized download URL
+//      (?alt=media&token=<uuid>) and saves it to the sighting document in Firestore.
+//      Firestore security rules strictly control who can read that document:
+//        - Pending / rejected sightings: reporter and verified admins only.
+//        - Approved sightings: publicly readable on the Community Map.
+//   4. Deleting a sighting deletes the underlying Storage object so its token is revoked.
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Global default-deny safety net
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isVerifiedUser() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'naikspoorthi6@gmail.com'
+        || request.auth.token.admin == true
+      );
+    }
+
+    function isValidSightingFileName(fileName) {
+      return fileName is string
+        && fileName.size() >= 6
+        && fileName.size() <= 136
+        && fileName.matches('^sgt_[a-zA-Z0-9_\\-]+\\.(jpg|jpeg|png|webp)$');
+    }
+
+    function isValidSightingImage() {
+      return request.resource != null
+        && request.resource.size >= 100
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType != null
+        && request.resource.contentType.matches('^image/(jpeg|png|webp)$');
+    }
+
+    // Per-user deterministic path: sightings/{userId}/{sightingId}.jpg
+    // Deterministic naming prevents duplicate files when retrying a failed upload.
+    match /sightings/{userId}/{fileName} {
+      allow get: if isValidSightingFileName(fileName)
+        && (isVerifiedOwner(userId) || isAdmin());
+
+      allow list: if false;
+
+      allow create, update: if isVerifiedOwner(userId)
+        && isValidSightingFileName(fileName)
+        && isValidSightingImage();
+
+      allow delete: if isValidSightingFileName(fileName)
+        && (isVerifiedOwner(userId) || isAdmin());
+    }
+
+    // Legacy flat path (sightings/{sightingId}.jpg) — block all new uploads, allow admin cleanup only
+    match /sightings/{fileName} {
+      allow get: if isValidSightingFileName(fileName) && isAdmin();
+      allow list, create, update: if false;
+      allow delete: if isValidSightingFileName(fileName) && isAdmin();
+    }
+  }
+}

@@ -89,6 +89,20 @@ service cloud.firestore {
       ];
     }
 
+    function isValidSightingPhotoUrl(url) {
+      return url == null || (
+        url is string
+        && url.size() <= 1000
+        && url.matches('^https://firebasestorage\\.googleapis\\.com/v0/b/confident-monolith-9f6vf\\.(firebasestorage\\.app|appspot\\.com)/o/sightings%2F[a-zA-Z0-9_%.\\-/?=&]+$')
+      );
+    }
+
+    function isBoundSightingPhotoUrl(url, ownerUid, sightingId) {
+      return url is string
+        && url.size() <= 1000
+        && url.matches('^https://firebasestorage\\.googleapis\\.com/v0/b/confident-monolith-9f6vf\\.(firebasestorage\\.app|appspot\\.com)/o/sightings%2F' + ownerUid + '%2F' + sightingId + '\\.(jpg|jpeg|png|webp)\\?[a-zA-Z0-9_%.\\-&=]+$');
+    }
+
     function isValidAnimal(a) {
       // Exact 12-key check via size() == 12 combined with direct access of all 12 keys
       // keeps per-request expression count well below Firestore's 1,000-expression limit.
@@ -238,11 +252,7 @@ service cloud.firestore {
         && isNonEmptyString(data.generalLocation, 140)
         && data.description is string
         && data.description.size() <= 800
-        && (data.photoUrl == null || (
-          data.photoUrl is string
-          && data.photoUrl.size() <= 600
-          && data.photoUrl.matches('^https://.+')
-        ))
+        && isValidSightingPhotoUrl(data.photoUrl)
         && data.hasLocalPhoto is bool
         && isValidConservationStatus(data.conservationStatus)
         && data.isSensitive is bool
@@ -291,6 +301,7 @@ service cloud.firestore {
         && isValidId(sightingId)
         && isValidSighting(incoming())
         && incoming().reporterId == request.auth.uid
+        && (incoming().photoUrl == null || isBoundSightingPhotoUrl(incoming().photoUrl, request.auth.uid, sightingId))
         && incoming().moderationStatus == 'pending'
         && incoming().moderationNote == ''
         && incoming().reviewedBy == null
@@ -306,18 +317,25 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Action: Reporter edits own pending sighting (cannot self-approve)
+          // Action: Reporter edits own pending sighting or retries/replaces its photo (cannot self-approve)
           (
             isVerifiedUser()
             && existing().reporterId == request.auth.uid
             && existing().moderationStatus == 'pending'
             && incoming().moderationStatus == 'pending'
+            && (
+              incoming().photoUrl == existing().photoUrl
+              || incoming().photoUrl == null
+              || isBoundSightingPhotoUrl(incoming().photoUrl, request.auth.uid, sightingId)
+            )
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'animalName',
               'scientificName',
               'sightingDate',
               'generalLocation',
               'description',
+              'photoUrl',
+              'hasLocalPhoto',
               'conservationStatus',
               'isSensitive',
               'locationObfuscated',
@@ -328,16 +346,45 @@ service cloud.firestore {
             ])
           )
           ||
-          // Action: Admin moderates sighting and may tighten location privacy
+          // Action: Reporter attaches a missing photograph to own approved sighting (re-queued for moderation review)
+          (
+            isVerifiedUser()
+            && existing().reporterId == request.auth.uid
+            && existing().moderationStatus == 'approved'
+            && existing().photoUrl == null
+            && incoming().photoUrl != null
+            && isBoundSightingPhotoUrl(incoming().photoUrl, request.auth.uid, sightingId)
+            && incoming().moderationStatus == 'pending'
+            && incoming().reviewedBy == null
+            && incoming().reviewedAt == null
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'photoUrl',
+              'hasLocalPhoto',
+              'moderationStatus',
+              'reviewedBy',
+              'reviewedAt',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action: Admin moderates sighting, may tighten location privacy, or attach/repair photograph
           (
             isAdmin()
             && incoming().reviewedBy == request.auth.uid
             && incoming().reviewedAt == request.time
+            && (
+              incoming().photoUrl == existing().photoUrl
+              || incoming().photoUrl == null
+              || isBoundSightingPhotoUrl(incoming().photoUrl, existing().reporterId, sightingId)
+              || isBoundSightingPhotoUrl(incoming().photoUrl, request.auth.uid, sightingId)
+            )
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'moderationStatus',
               'moderationNote',
               'reviewedBy',
               'reviewedAt',
+              'photoUrl',
+              'hasLocalPhoto',
               'conservationStatus',
               'isSensitive',
               'locationObfuscated',

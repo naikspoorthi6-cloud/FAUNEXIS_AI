@@ -5,7 +5,12 @@ import { AppShell } from './components/AppShell';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { SplashScreen } from './components/SplashScreen';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
-import { analyzeAnimalImage } from './lib/api';
+import {
+  analyzeAnimalImage,
+  AnalysisRequestError,
+  clearClientAnalysisCaches,
+  lookupCachedAnimalAnalysis,
+} from './lib/api';
 import {
   ADMIN_BOOTSTRAP_EMAIL,
   auth,
@@ -14,7 +19,7 @@ import {
   isFirestoreOfflineError,
   testFirestoreConnection,
 } from './lib/firebase';
-import type { PreparedImage } from './lib/imageUtils';
+import { ensureImageHash, type PreparedImage } from './lib/imageUtils';
 import { loadLocalPreferences } from './lib/localStore';
 import {
   clearAllDetectionHistory,
@@ -38,6 +43,8 @@ import { SettingsScreen } from './screens/SettingsScreen';
 import { SightingsScreen } from './screens/SightingsScreen';
 import { UploadScreen } from './screens/UploadScreen';
 import type {
+  AnalysisErrorState,
+  AnalysisMeta,
   AnalysisResponse,
   AppScreen,
   BiologicalCategory,
@@ -89,7 +96,8 @@ function FaunexisApp() {
 
   const [pendingImage, setPendingImage] = useState<PreparedImage | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
-  const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [analysisStage, setAnalysisStage] = useState<string | null>(null);
+  const [analysisError, setAnalysisError] = useState<AnalysisErrorState | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
   const [activeResult, setActiveResult] = useState<{
@@ -97,6 +105,7 @@ function FaunexisApp() {
     isPersisted: boolean;
     analysis?: AnalysisResponse;
     image?: PreparedImage | null;
+    meta?: AnalysisMeta | null;
   } | null>(null);
   const [savingResult, setSavingResult] = useState(false);
 
@@ -328,28 +337,153 @@ function FaunexisApp() {
     }
   };
 
+  const openDraftResult = (
+    analysis: AnalysisResponse,
+    source: DetectionSource,
+    image: PreparedImage,
+    meta: AnalysisMeta,
+  ) => {
+    const nowMs = Date.now();
+    const draft: DetectionRecord = {
+      id: generateSafeId('draft'),
+      ...deriveRecordSummary(analysis, source, 'local', false, false),
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+      imageDataUrl: image.dataUrl,
+      thumbnailDataUrl: image.thumbnailDataUrl,
+      storageScope: 'local',
+    };
+    setActiveResult({ record: draft, isPersisted: false, analysis, image, meta });
+    setPreviousScreen(source === 'camera' ? 'home' : 'upload');
+    setScreen('results');
+    window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+  };
+
   const runImageAnalysis = async (
     image: PreparedImage,
     source: DetectionSource,
     liveHints?: LiveDetectionHint[],
+    options?: { forceCloud?: boolean; skipLocalFallback?: boolean; localOnly?: boolean },
   ) => {
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
 
     setAnalyzing(true);
+    setAnalysisStage(null);
     setAnalysisError(null);
     setNotice(null);
 
+    const attemptLocalFallback = async (
+      fallbackReason: string,
+      retryAfterSec: number | null,
+      retryAtMs: number | null,
+    ): Promise<string | null> => {
+      try {
+        setAnalysisStage(
+          options?.localOnly
+            ? 'Loading on-device wildlife classifier…'
+            : 'Cloud AI unavailable — switching to on-device wildlife recognition…',
+        );
+        const { runLocalFallbackDetection } = await import('./lib/localFallbackDetector');
+        const localResult = await runLocalFallbackDetection(image, {
+          liveHints,
+          onProgress: (message) => {
+            if (!controller.signal.aborted) {
+              setAnalysisStage(message);
+            }
+          },
+        });
+        if (controller.signal.aborted) return null;
+        openDraftResult(localResult.analysis, source, image, {
+          engine: 'local-fallback',
+          cached: false,
+          model: localResult.modelLabel,
+          speciesCatalogSize: localResult.catalogSize,
+          verificationLevel: 'local-estimate',
+          candidatesByAnimalId: localResult.candidatesByAnimalId,
+          fallbackReason,
+          retryAfterSec,
+          retryAtMs,
+        });
+        return null;
+      } catch (fallbackErr) {
+        return fallbackErr instanceof Error
+          ? fallbackErr.message
+          : 'On-device wildlife recognition model could not be loaded right now.';
+      }
+    };
+
     try {
-      const analysis = await analyzeAnimalImage(
+      const imageHash = await ensureImageHash(image);
+      if (controller.signal.aborted) return;
+
+      if (options?.localOnly) {
+        const fallbackErr = await attemptLocalFallback(
+          'Analyzed locally at your request using the on-device wildlife classifier.',
+          null,
+          null,
+        );
+        if (fallbackErr !== null && !controller.signal.aborted) {
+          setAnalysisError({
+            category: 'server',
+            message: fallbackErr,
+            retryAfterSec: null,
+            retryAtMs: null,
+            canRetry: true,
+            canUseLocalFallback: false,
+          });
+        }
+        return;
+      }
+
+      // Fast path: reuse cached cloud identification even if the device is currently offline
+      if (!options?.forceCloud) {
+        const cached = await lookupCachedAnimalAnalysis(imageHash);
+        if (controller.signal.aborted) return;
+        if (cached) {
+          const { analysis, meta } = cached;
+          if (preferences.autoSaveHistory) {
+            try {
+              const saved = await createDetectionRecord({
+                user: user && user.emailVerified ? user : null,
+                analysis,
+                source,
+                imageDataUrl: image.dataUrl,
+                thumbnailDataUrl: image.thumbnailDataUrl,
+                savePhotoLocally: preferences.savePhotosLocally,
+                isSaved: false,
+              });
+              setRecords((prev) => [saved, ...prev]);
+              setActiveResult({ record: saved, isPersisted: true, analysis, image, meta });
+              if (saved.storageScope === 'local') {
+                setPendingLocalCount((c) => c + 1);
+              }
+            } catch {
+              openDraftResult(analysis, source, image, meta);
+              return;
+            }
+            setPreviousScreen(source === 'camera' ? 'home' : 'upload');
+            setScreen('results');
+            window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+          } else {
+            openDraftResult(analysis, source, image, meta);
+          }
+          return;
+        }
+      }
+
+      const { analysis, meta } = await analyzeAnimalImage(
         {
           imageBase64: image.base64,
           mimeType: image.mimeType,
+          imageHash,
           liveHints,
+          forceCloud: options?.forceCloud,
         },
         controller.signal,
       );
+      if (controller.signal.aborted) return;
 
       if (preferences.autoSaveHistory) {
         try {
@@ -363,7 +497,7 @@ function FaunexisApp() {
             isSaved: false,
           });
           setRecords((prev) => [saved, ...prev]);
-          setActiveResult({ record: saved, isPersisted: true, analysis, image });
+          setActiveResult({ record: saved, isPersisted: true, analysis, image, meta });
           if (saved.storageScope === 'local') {
             setPendingLocalCount((c) => c + 1);
           }
@@ -380,32 +514,56 @@ function FaunexisApp() {
           });
           setRecords((prev) => [localFallback, ...prev]);
           setPendingLocalCount((c) => c + 1);
-          setActiveResult({ record: localFallback, isPersisted: true, analysis, image });
+          setActiveResult({ record: localFallback, isPersisted: true, analysis, image, meta });
         }
+        setPreviousScreen(source === 'camera' ? 'home' : 'upload');
+        setScreen('results');
+        window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
       } else {
-        const nowMs = Date.now();
-        const draft: DetectionRecord = {
-          id: generateSafeId('draft'),
-          ...deriveRecordSummary(analysis, source, 'local', false, false),
-          createdAtMs: nowMs,
-          updatedAtMs: nowMs,
-          imageDataUrl: image.dataUrl,
-          thumbnailDataUrl: image.thumbnailDataUrl,
-          storageScope: 'local',
-        };
-        setActiveResult({ record: draft, isPersisted: false, analysis, image });
+        openDraftResult(analysis, source, image, meta);
+      }
+    } catch (err) {
+      if (controller.signal.aborted) return;
+
+      if (err instanceof AnalysisRequestError) {
+        if (err.code === 'CANCELLED') return;
+
+        // Automatically switch to the free on-device wildlife classifier when cloud vision is unavailable
+        let fallbackFailureMsg: string | null = null;
+        if (err.fallbackRecommended && !options?.skipLocalFallback) {
+          fallbackFailureMsg = await attemptLocalFallback(err.message, err.retryAfterSec, err.retryAtMs);
+          if (fallbackFailureMsg === null) return;
+        }
+
+        if (!controller.signal.aborted) {
+          setAnalysisError({
+            category: err.category,
+            message: fallbackFailureMsg ? `${err.message} ${fallbackFailureMsg}` : err.message,
+            retryAfterSec: err.retryAfterSec,
+            retryAtMs: err.retryAtMs,
+            canRetry: err.canRetry,
+            canUseLocalFallback: err.fallbackRecommended && Boolean(options?.skipLocalFallback),
+          });
+        }
+        return;
       }
 
-      setPreviousScreen(source === 'camera' ? 'home' : 'upload');
-      setScreen('results');
-      window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
-    } catch (err) {
       const message = err instanceof Error ? err.message : 'Image analysis failed.';
       if (message !== 'Analysis was cancelled.') {
-        setAnalysisError(message);
+        setAnalysisError({
+          category: 'server',
+          message,
+          retryAfterSec: null,
+          retryAtMs: null,
+          canRetry: true,
+          canUseLocalFallback: true,
+        });
       }
     } finally {
-      setAnalyzing(false);
+      if (abortRef.current === controller) {
+        setAnalyzing(false);
+        setAnalysisStage(null);
+      }
     }
   };
 
@@ -418,6 +576,7 @@ function FaunexisApp() {
   const handleCancelAnalysis = () => {
     abortRef.current?.abort();
     setAnalyzing(false);
+    setAnalysisStage(null);
   };
 
   const persistDraftIfNeeded = async (
@@ -442,6 +601,7 @@ function FaunexisApp() {
       isPersisted: true,
       analysis: activeResult.analysis,
       image: activeResult.image,
+      meta: activeResult.meta,
     });
     return saved;
   };
@@ -525,6 +685,7 @@ function FaunexisApp() {
     setNotice(null);
     try {
       await clearAllDetectionHistory(user && user.emailVerified ? user : null, records);
+      clearClientAnalysisCaches();
       setRecords([]);
       setPendingLocalCount(0);
       setActiveResult(null);
@@ -652,6 +813,7 @@ function FaunexisApp() {
         {screen === 'upload' && (
           <UploadScreen
             analyzing={analyzing}
+            analysisStage={analysisStage}
             analysisError={analysisError}
             pendingImage={pendingImage}
             onSelectImage={(img) => {
@@ -659,6 +821,12 @@ function FaunexisApp() {
               setAnalysisError(null);
             }}
             onAnalyze={(img) => void runImageAnalysis(img, 'upload')}
+            onRetryAnalyze={(img) =>
+              void runImageAnalysis(img, 'upload', undefined, { forceCloud: true })
+            }
+            onRunLocalFallback={(img) =>
+              void runImageAnalysis(img, 'upload', undefined, { localOnly: true })
+            }
             onCancelAnalysis={handleCancelAnalysis}
             onOpenLiveCamera={() => navigate('live')}
           />
@@ -669,10 +837,36 @@ function FaunexisApp() {
             record={activeResult.record}
             isPersisted={activeResult.isPersisted}
             imageQualityNotes={activeResult.analysis?.imageQualityNotes}
+            analysisMeta={activeResult.meta}
             preferences={preferences}
             saving={savingResult}
             onBack={() => navigate(previousScreen === 'results' ? 'history' : previousScreen)}
             onGoHome={() => navigate('home')}
+            onRetryCloud={
+              (activeResult.meta?.engine === 'local-fallback' ||
+                activeResult.record.animals.some((a) => a.id.startsWith('local_animal_'))) &&
+              (activeResult.image || activeResult.record.imageDataUrl)
+                ? () => {
+                    const existing = activeResult.image;
+                    const dataUrl = existing?.dataUrl || activeResult.record.imageDataUrl!;
+                    const mimeMatch = dataUrl.match(/^data:(image\/(?:jpeg|png|webp));base64,/);
+                    const img: PreparedImage = existing ?? {
+                      dataUrl,
+                      base64: dataUrl.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, ''),
+                      mimeType: (mimeMatch?.[1] as PreparedImage['mimeType']) || 'image/jpeg',
+                      thumbnailDataUrl: activeResult.record.thumbnailDataUrl || dataUrl,
+                      width: 1024,
+                      height: 768,
+                    };
+                    setPendingImage(img);
+                    setScreen('upload');
+                    void runImageAnalysis(img, activeResult.record.source, undefined, {
+                      forceCloud: true,
+                      skipLocalFallback: true,
+                    });
+                  }
+                : undefined
+            }
             onAnalyzeAnother={() => {
               setPendingImage(null);
               setAnalysisError(null);

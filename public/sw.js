@@ -40,20 +40,22 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
 
-  // Never intercept backend API calls or Firestore/Auth traffic
+  // Never intercept backend API calls or Firestore/Auth/Storage traffic
   if (
     url.pathname.startsWith('/api/') ||
     url.hostname.includes('firestore.googleapis.com') ||
+    url.hostname.includes('firebasestorage.googleapis.com') ||
     url.hostname.includes('identitytoolkit.googleapis.com') ||
     url.hostname.includes('securetoken.googleapis.com')
   ) {
     return;
   }
 
-  // Cache-first for TensorFlow.js COCO-SSD model shards to enable offline live detection
+  // Cache-first for TensorFlow.js models, ONNX runtime WASM, and precomputed wildlife species index
   if (
-    url.hostname.includes('storage.googleapis.com') &&
-    url.pathname.includes('tfjs-models')
+    (url.hostname.includes('storage.googleapis.com') && url.pathname.includes('tfjs-models')) ||
+    (url.origin === self.location.origin &&
+      (url.pathname.startsWith('/data/bioclip-wildlife-') || url.pathname.startsWith('/ort/')))
   ) {
     event.respondWith(
       caches.open(MODEL_CACHE_NAME).then(async (cache) => {

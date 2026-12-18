@@ -1,8 +1,17 @@
 import 'dotenv/config';
 import express from 'express';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI } from '@google/genai';
+import {
+  classifyUpstreamError,
+  createInFlightDeduplicator,
+  createModelCircuitBreaker,
+  createRateLimiter,
+  createTtlCache,
+  executeVisionWithFailover,
+} from './src/lib/apiResilience.ts';
 import {
   CONSERVATION_STATUS_META,
   isSensitiveConservationStatus,
@@ -10,6 +19,7 @@ import {
   sanitizeAnalysisResponse,
 } from './src/lib/schemaLimits.ts';
 import type {
+  AnalysisResponse,
   ConservationInfo,
   ConservationStatusCode,
   GeocodeSuggestion,
@@ -38,51 +48,19 @@ const ANIMAL_ICONIC_TAXA = new Set([
   'Animalia',
 ]);
 
-function createRateLimiter(maxRequests: number, windowMs = RATE_WINDOW_MS) {
-  const buckets = new Map<string, { count: number; resetAt: number }>();
-  return (clientKey: string): boolean => {
-    const now = Date.now();
-    const entry = buckets.get(clientKey);
-    if (!entry || now > entry.resetAt) {
-      buckets.set(clientKey, { count: 1, resetAt: now + windowMs });
-      if (buckets.size > 500) {
-        for (const [k, v] of buckets.entries()) {
-          if (now > v.resetAt) buckets.delete(k);
-        }
-      }
-      return true;
-    }
-    if (entry.count >= maxRequests) return false;
-    entry.count += 1;
-    return true;
-  };
-}
+const VISION_MODELS = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const;
 
-function createTtlCache<T>(maxEntries: number, ttlMs: number) {
-  const store = new Map<string, { value: T; expiresAt: number }>();
-  return {
-    get(key: string): T | null {
-      const entry = store.get(key);
-      if (!entry) return null;
-      if (Date.now() > entry.expiresAt) {
-        store.delete(key);
-        return null;
-      }
-      return entry.value;
-    },
-    set(key: string, value: T): void {
-      if (store.size >= maxEntries) {
-        const oldest = store.keys().next().value;
-        if (oldest !== undefined) store.delete(oldest);
-      }
-      store.set(key, { value, expiresAt: Date.now() + ttlMs });
-    },
-  };
-}
+const analyzeBurstLimiter = createRateLimiter(60, RATE_WINDOW_MS);
+const analyzeUpstreamLimiter = createRateLimiter(12, RATE_WINDOW_MS);
+const conservationLimiter = createRateLimiter(60, RATE_WINDOW_MS);
+const geocodeLimiter = createRateLimiter(30, RATE_WINDOW_MS);
 
-const analyzeLimiter = createRateLimiter(30);
-const conservationLimiter = createRateLimiter(60);
-const geocodeLimiter = createRateLimiter(30);
+const analysisCache = createTtlCache<{ analysis: AnalysisResponse; model: string }>(
+  120,
+  60 * 60 * 1000,
+);
+const analysisInFlight = createInFlightDeduplicator<{ analysis: AnalysisResponse; model: string }>();
+const visionBreaker = createModelCircuitBreaker();
 
 const conservationCache = createTtlCache<ConservationInfo>(300, 6 * 60 * 60 * 1000);
 const geocodeCache = createTtlCache<GeocodeSuggestion[]>(200, 60 * 60 * 1000);
@@ -516,25 +494,6 @@ const RESPONSE_SCHEMA = {
   required: ['status', 'summaryMessage', 'imageQualityNotes', 'animals'],
 };
 
-async function withRetry<T>(task: () => Promise<T>, retries = 1): Promise<T> {
-  let attempt = 0;
-  while (true) {
-    try {
-      return await task();
-    } catch (err: unknown) {
-      const code =
-        (err as { status?: number; statusCode?: number })?.status ??
-        (err as { statusCode?: number })?.statusCode ??
-        0;
-      if (attempt >= retries || ![429, 502, 503, 504].includes(code)) {
-        throw err;
-      }
-      attempt += 1;
-      await new Promise((resolve) => setTimeout(resolve, 900 * attempt));
-    }
-  }
-}
-
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
@@ -546,13 +505,25 @@ async function startServer() {
     const mapsKey = process.env.VITE_GOOGLE_MAPS_API_KEY || process.env.GOOGLE_MAPS_API_KEY || '';
     const mapsConfigured = Boolean(mapsKey) && !mapsKey.startsWith('MY_');
     const iucnTokenConfigured = Boolean((process.env.IUCN_API_TOKEN || '').trim());
-    res.json({ ok: true, geminiConfigured, mapsConfigured, iucnTokenConfigured });
+    const recovery = visionBreaker.getEarliestRecovery(VISION_MODELS);
+    res.json({
+      ok: true,
+      geminiConfigured,
+      mapsConfigured,
+      iucnTokenConfigured,
+      visionCooldownUntilMs: recovery.allOpen ? recovery.openUntilMs : null,
+    });
   });
 
   app.get('/api/conservation', async (req, res) => {
     try {
-      if (!conservationLimiter(req.ip || 'unknown')) {
-        res.status(429).json({ error: 'Too many conservation lookup requests. Please wait a minute.' });
+      const limitDecision = conservationLimiter(req.ip || 'unknown');
+      if (!limitDecision.allowed) {
+        res.setHeader('Retry-After', String(limitDecision.retryAfterSec));
+        res.status(429).json({
+          error: 'Too many conservation lookup requests. Please wait a minute.',
+          retryAfterSec: limitDecision.retryAfterSec,
+        });
         return;
       }
 
@@ -590,8 +561,13 @@ async function startServer() {
 
   app.get('/api/geocode', async (req, res) => {
     try {
-      if (!geocodeLimiter(req.ip || 'unknown')) {
-        res.status(429).json({ error: 'Too many location lookup requests. Please wait a minute.' });
+      const limitDecision = geocodeLimiter(req.ip || 'unknown');
+      if (!limitDecision.allowed) {
+        res.setHeader('Retry-After', String(limitDecision.retryAfterSec));
+        res.status(429).json({
+          error: 'Too many location lookup requests. Please wait a minute.',
+          retryAfterSec: limitDecision.retryAfterSec,
+        });
         return;
       }
 
@@ -685,15 +661,30 @@ async function startServer() {
   });
 
   app.post('/api/analyze-image', async (req, res) => {
+    const clientIp = req.ip || 'unknown';
     try {
-      if (!analyzeLimiter(req.ip || 'unknown')) {
-        res.status(429).json({ error: 'Too many requests. Please wait a minute and try again.' });
+      const burstDecision = analyzeBurstLimiter(clientIp);
+      if (!burstDecision.allowed) {
+        res.setHeader('Retry-After', String(burstDecision.retryAfterSec));
+        res.status(429).json({
+          error: 'Too many requests in a short window. Please wait a moment and try again.',
+          code: 'THROTTLED',
+          retryable: true,
+          retryAfterSec: burstDecision.retryAfterSec,
+          retryAtMs: Date.now() + burstDecision.retryAfterSec * 1000,
+          fallbackRecommended: true,
+        });
         return;
       }
 
       const payload = req.body as Record<string, unknown> | null;
       if (!payload || typeof payload !== 'object') {
-        res.status(400).json({ error: 'Invalid request body.' });
+        res.status(400).json({
+          error: 'Invalid request body.',
+          code: 'INVALID_IMAGE',
+          retryable: false,
+          fallbackRecommended: false,
+        });
         return;
       }
 
@@ -702,26 +693,78 @@ async function startServer() {
       const rawImage = typeof payload.imageBase64 === 'string' ? payload.imageBase64.trim() : '';
 
       if (!ALLOWED_MIME_TYPES.has(mimeType)) {
-        res.status(400).json({ error: 'Please upload a JPEG, PNG, or WebP photograph.' });
+        res.status(400).json({
+          error: 'Please upload a JPEG, PNG, or WebP photograph.',
+          code: 'INVALID_IMAGE',
+          retryable: false,
+          fallbackRecommended: false,
+        });
         return;
       }
 
       const cleanBase64 = rawImage.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
       if (!cleanBase64 || !/^[A-Za-z0-9+/=\r\n]+$/.test(cleanBase64)) {
-        res.status(400).json({ error: 'Invalid base64 image payload.' });
+        res.status(400).json({
+          error: 'Invalid image payload. Please choose another photograph.',
+          code: 'INVALID_IMAGE',
+          retryable: false,
+          fallbackRecommended: false,
+        });
         return;
       }
 
-      const byteLength = Math.floor((cleanBase64.length * 3) / 4);
+      const strippedBase64 = cleanBase64.replace(/\s+/g, '');
+      const byteLength = Math.floor((strippedBase64.length * 3) / 4);
       if (byteLength < MIN_IMAGE_BYTES || byteLength > MAX_IMAGE_BYTES) {
-        res.status(400).json({ error: 'Image size must be between 100 bytes and 10 MB.' });
+        res.status(400).json({
+          error: 'Image size must be between 100 bytes and 10 MB.',
+          code: 'INVALID_IMAGE',
+          retryable: false,
+          fallbackRecommended: false,
+        });
         return;
       }
 
-      const headerBytes = Buffer.from(cleanBase64.replace(/\s+/g, '').slice(0, 24), 'base64');
-      if (!matchesImageSignature(headerBytes, mimeType)) {
-        res.status(400).json({ error: 'File contents do not match the declared JPEG, PNG, or WebP image format.' });
+      const imageBytes = Buffer.from(strippedBase64, 'base64');
+      if (!matchesImageSignature(imageBytes, mimeType)) {
+        res.status(400).json({
+          error: 'File contents do not match the declared JPEG, PNG, or WebP image format.',
+          code: 'INVALID_IMAGE',
+          retryable: false,
+          fallbackRecommended: false,
+        });
         return;
+      }
+
+      // Reuse cached cloud analysis for identical images without counting against upstream quota
+      const imageHash = crypto.createHash('sha256').update(imageBytes).digest('hex');
+      const cached = analysisCache.get(imageHash);
+      if (cached) {
+        res.setHeader('X-Faunexis-Cache', 'HIT');
+        res.setHeader('X-Faunexis-Engine', 'cloud');
+        res.setHeader('X-Faunexis-Model', cached.model);
+        res.json({
+          ...cached.analysis,
+          _meta: { engine: 'cloud', cached: true, model: cached.model },
+        });
+        return;
+      }
+
+      // Only count new upstream calls against the per-IP upstream throttle (deduplicated requests share one call)
+      if (!analysisInFlight.has(imageHash)) {
+        const upstreamDecision = analyzeUpstreamLimiter(clientIp);
+        if (!upstreamDecision.allowed) {
+          res.setHeader('Retry-After', String(upstreamDecision.retryAfterSec));
+          res.status(429).json({
+            error: `Please wait ${upstreamDecision.retryAfterSec}s before analyzing another new image.`,
+            code: 'THROTTLED',
+            retryable: true,
+            retryAfterSec: upstreamDecision.retryAfterSec,
+            retryAtMs: Date.now() + upstreamDecision.retryAfterSec * 1000,
+            fallbackRecommended: true,
+          });
+          return;
+        }
       }
 
       let hintLine = '';
@@ -735,115 +778,115 @@ async function startServer() {
         hintLine = ` Unverified on-device camera hints: ${items.join(', ')}. Verify independently and reject any false positives.`;
       }
 
-      const ai = createAiClient();
-      const callVision = (
-        model: 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite',
-        thinking: 'medium' | 'low',
-      ) =>
-        ai.interactions.create({
-          model,
-          system_instruction: SYSTEM_PROMPT,
-          store: false,
-          generation_config: { thinking_level: thinking },
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: RESPONSE_SCHEMA,
+      const outcome = await analysisInFlight.run(imageHash, async () => {
+        const ai = createAiClient();
+        const { result: interaction, model } = await executeVisionWithFailover({
+          models: VISION_MODELS,
+          breaker: visionBreaker,
+          maxRetriesPerModel: 1,
+          maxInlineWaitSec: 5,
+          onFallback: (fromModel, toModel, classified) => {
+            console.warn(
+              `[/api/analyze-image] ${fromModel} returned ${classified.code}; switching to ${toModel}.`,
+            );
           },
-          input: [
-            {
-              type: 'image',
-              mime_type: mimeType,
-              data: cleanBase64,
-            },
-            {
-              type: 'text',
-              text: `Check whether any real animal appears in this photograph. If present, locate and describe each distinct animal.${hintLine}`,
-            },
-          ],
+          callModel: (modelName) =>
+            ai.interactions.create({
+              model: modelName,
+              system_instruction: SYSTEM_PROMPT,
+              store: false,
+              generation_config: {
+                thinking_level: modelName === 'gemini-4-hydrogen' ? 'medium' : 'low',
+              },
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: RESPONSE_SCHEMA,
+              },
+              input: [
+                {
+                  type: 'image',
+                  mime_type: mimeType,
+                  data: strippedBase64,
+                },
+                {
+                  type: 'text',
+                  text: `Check whether any real animal appears in this photograph. If present, locate and describe each distinct animal.${hintLine}`,
+                },
+              ],
+            }),
         });
 
-      let interaction;
-      try {
-        interaction = await callVision('gemini-4-hydrogen', 'medium');
-      } catch (primaryErr: unknown) {
-        const errObj = primaryErr as {
-          status?: number;
-          statusCode?: number;
-          name?: string;
-          message?: string;
-        };
-        const primaryCode = errObj?.status ?? errObj?.statusCode ?? 0;
-        const isTimeout =
-          errObj?.name === 'AbortError' ||
-          errObj?.name === 'TimeoutError' ||
-          (typeof errObj?.message === 'string' && errObj.message.toLowerCase().includes('timeout'));
-        if (primaryCode === 503 || primaryCode === 504 || isTimeout) {
-          console.warn(
-            '[/api/analyze-image] Primary model busy/timed out; retrying with gemini-3.5-flash-lite.',
-          );
-          interaction = await withRetry(() => callVision('gemini-3.5-flash-lite', 'low'), 1);
-        } else {
-          throw primaryErr;
+        const text = interaction.output_text?.trim();
+        if (!text) {
+          throw new Error('Empty response from vision service.');
         }
-      }
 
-      const text = interaction.output_text?.trim();
-      if (!text) {
-        res.status(502).json({ error: 'Empty response from vision service. Please try again.' });
-        return;
-      }
+        const cleaned = text
+          .replace(/^```json\s*/i, '')
+          .replace(/^```\s*/i, '')
+          .replace(/\s*```$/i, '')
+          .trim();
 
-      const cleaned = text
-        .replace(/^```json\s*/i, '')
-        .replace(/^```\s*/i, '')
-        .replace(/\s*```$/i, '')
-        .trim();
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(cleaned);
+        } catch {
+          throw new Error('Unexpected analysis format from vision service.');
+        }
 
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(cleaned);
-      } catch {
-        res.status(502).json({ error: 'Unexpected analysis format. Please try again.' });
-        return;
-      }
+        const sanitized = sanitizeAnalysisResponse(parsed);
+        const entry = { analysis: sanitized, model };
+        analysisCache.set(imageHash, entry);
+        return entry;
+      });
 
-      res.json(sanitizeAnalysisResponse(parsed));
+      res.setHeader('X-Faunexis-Cache', 'MISS');
+      res.setHeader('X-Faunexis-Engine', 'cloud');
+      res.setHeader('X-Faunexis-Model', outcome.model);
+      res.json({
+        ...outcome.analysis,
+        _meta: { engine: 'cloud', cached: false, model: outcome.model },
+      });
     } catch (err: unknown) {
-      const e = err as { status?: number; statusCode?: number; message?: string };
-      const code = e?.status ?? e?.statusCode ?? 500;
-      console.error('[/api/analyze-image]', code, e?.message || err);
+      const classified = classifyUpstreamError(err);
+      console.error('[/api/analyze-image]', classified.httpStatus, classified.code, classified.message);
 
-      if (code === 400 || code === 403) {
-        res.status(code).json({
-          error:
-            'Analysis failed due to an API key or permission error. Check GEMINI_API_KEY in Settings > Secrets.',
-        });
-        return;
+      if (classified.retryAfterSec !== null) {
+        res.setHeader('Retry-After', String(classified.retryAfterSec));
       }
-      if (code === 429) {
-        res.status(429).json({
-          error:
-            'Quota exceeded. Wait briefly or attach a billing-enabled Gemini API key in Settings > Secrets.',
-        });
-        return;
-      }
-      if (code === 503) {
-        const isMissingKey = e?.message?.includes('GEMINI_API_KEY');
-        res.status(503).json({
-          error: isMissingKey
-            ? e?.message
-            : 'The Gemini vision service is temporarily experiencing high demand. Please retry in a moment.',
-        });
-        return;
-      }
-      res.status(code >= 400 && code < 600 ? code : 500).json({
-        error: 'Unable to analyze this image right now. Check your connection and try again.',
+      res.status(classified.httpStatus).json({
+        error: classified.message,
+        code: classified.code,
+        retryable: classified.retryable,
+        retryAfterSec: classified.retryAfterSec,
+        retryAtMs:
+          classified.retryAfterSec !== null ? Date.now() + classified.retryAfterSec * 1000 : null,
+        fallbackRecommended: classified.fallbackRecommended,
       });
     }
   });
 
   if (process.env.NODE_ENV !== 'production') {
+    const ortDistDir = path.resolve(__dirname, 'node_modules/onnxruntime-web/dist');
+    const allowedOrtFiles = new Set([
+      'ort-wasm-simd-threaded.wasm',
+      'ort-wasm-simd-threaded.mjs',
+    ]);
+    app.get('/ort/:file', (req, res) => {
+      const file = req.params.file;
+      if (!allowedOrtFiles.has(file)) {
+        res.status(404).end();
+        return;
+      }
+      if (file.endsWith('.wasm')) {
+        res.setHeader('Content-Type', 'application/wasm');
+      } else {
+        res.setHeader('Content-Type', 'text/javascript; charset=utf-8');
+      }
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.sendFile(path.join(ortDistDir, file));
+    });
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },

@@ -15,13 +15,13 @@ import {
   XCircle,
 } from 'lucide-react';
 import { PWAInstallButton } from '../components/PWAInstallButton';
+import { SightingPhoto } from '../components/SightingPhoto';
 import {
   formatDetectionDate,
   formatIsoDate,
   getModerationMeta,
   getStatusTextClass,
 } from '../lib/formatters';
-import { isSafeImageDisplayUrl } from '../lib/schemaLimits';
 import {
   BIOLOGICAL_CATEGORIES,
   type AppScreen,
@@ -527,13 +527,6 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             <div className="mt-4 divide-y divide-line rounded-2xl border border-line bg-white overflow-hidden">
               {mySightings.slice(0, 5).map((item) => {
                 const mod = getModerationMeta(item.moderationStatus);
-                const photo =
-                  !failedImages[`sgt_${item.id}`] &&
-                  ((item.photoUrl && isSafeImageDisplayUrl(item.photoUrl) && item.photoUrl) ||
-                    (item.localPhotoDataUrl &&
-                      isSafeImageDisplayUrl(item.localPhotoDataUrl) &&
-                      item.localPhotoDataUrl) ||
-                    null);
                 return (
                   <button
                     key={item.id}
@@ -541,21 +534,13 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                     onClick={() => onOpenSightingsTab('mine')}
                     className="flex w-full items-center gap-4 px-5 py-3.5 text-left hover:bg-forest-50/70 transition-colors"
                   >
-                    <div className="h-12 w-12 shrink-0 overflow-hidden rounded-xl bg-forest-100/70">
-                      {photo ? (
-                        <img
-                          src={photo}
-                          alt={item.animalName}
-                          referrerPolicy="no-referrer"
-                          onError={() => markFailed(`sgt_${item.id}`)}
-                          className="h-full w-full object-cover"
-                        />
-                      ) : (
-                        <div className="flex h-full w-full items-center justify-center text-ink-400">
-                          <MapPin className="h-4 w-4" aria-hidden="true" />
-                        </div>
-                      )}
-                    </div>
+                    <SightingPhoto
+                      photoUrl={item.photoUrl}
+                      localPhotoDataUrl={item.localPhotoDataUrl}
+                      alt={item.animalName}
+                      compact
+                      className="h-12 w-12 shrink-0 rounded-xl"
+                    />
                     <div className="min-w-0 flex-1">
                       <p className="text-sm font-semibold text-ink-900 truncate">
                         {item.animalName}

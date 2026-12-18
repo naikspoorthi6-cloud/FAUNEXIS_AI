@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   isSafeHttpsUrl,
+  isSafeSightingPhotoUrl,
   isValidDocumentId,
   isValidIsoDate,
   obfuscateCoordinates,
@@ -137,13 +138,59 @@ function runTests() {
   assert.equal(isValidIsoDate('2026-02-30'), false);
   assert.equal(isValidIsoDate('not-a-date'), false);
 
+  // 19. Sighting photoUrl bound to Firebase Storage bucket, owner UID, and sighting ID
+  assert.match(rules, /function isValidSightingPhotoUrl\(url\)/);
+  assert.match(rules, /function isBoundSightingPhotoUrl\(url, ownerUid, sightingId\)/);
+  assert.match(
+    rules,
+    /incoming\(\)\.photoUrl == null \|\| isBoundSightingPhotoUrl\(incoming\(\)\.photoUrl, request\.auth\.uid, sightingId\)/,
+  );
+  const validPhotoUrl =
+    'https://firebasestorage.googleapis.com/v0/b/confident-monolith-9f6vf.firebasestorage.app/o/sightings%2Falice_1%2Fsgt_abc123.jpg?alt=media&token=1234-5678';
+  assert.equal(isSafeSightingPhotoUrl(validPhotoUrl, 'alice_1', 'sgt_abc123'), true);
+  assert.equal(isSafeSightingPhotoUrl(validPhotoUrl, 'bob_2', 'sgt_abc123'), false);
+  assert.equal(isSafeSightingPhotoUrl(validPhotoUrl, 'alice_1', 'sgt_other'), false);
+  assert.equal(isSafeSightingPhotoUrl('https://evil.example/a.jpg', 'alice_1', 'sgt_abc123'), false);
+  assert.equal(
+    isSafeSightingPhotoUrl(
+      'https://firebasestorage.googleapis.com/v0/b/confident-monolith-9f6vf.firebasestorage.app/o/sightings%2Falice_1%2Fsgt_abc123.evil.jpg?alt=media',
+      'alice_1',
+      'sgt_abc123',
+    ),
+    false,
+  );
+  assert.equal(
+    isSafeSightingPhotoUrl(
+      'https://firebasestorage.googleapis.com/v0/b/other-project.firebasestorage.app/o/sightings%2Falice_1%2Fsgt_abc123.jpg?alt=media',
+      'alice_1',
+      'sgt_abc123',
+    ),
+    false,
+  );
+
+  // 20. Pending sighting updates allow photoUrl retry; approved attach requires photoUrl == null & re-queues pending
+  assert.match(rules, /existing\(\)\.moderationStatus == 'approved'\s*&& existing\(\)\.photoUrl == null\s*&& incoming\(\)\.photoUrl != null/);
+
+  // 21. Firebase Storage rules exist, default-deny, block list, and enforce verified owner + image type + size <= 5MB
+  const storageRulesPath = path.resolve('storage.rules');
+  assert.equal(fs.existsSync(storageRulesPath), true, 'storage.rules must exist');
+  const storageRules = fs.readFileSync(storageRulesPath, 'utf8');
+  assert.match(storageRules, /service firebase\.storage/);
+  assert.match(storageRules, /match \/\{allPaths=\*\*\}\s*\{\s*allow read, write: if false;/);
+  assert.match(storageRules, /allow list: if false;/);
+  assert.match(storageRules, /request\.auth\.token\.email_verified == true/);
+  assert.match(storageRules, /request\.resource\.size <= 5 \* 1024 \* 1024/);
+  assert.match(storageRules, /request\.resource\.contentType\.matches\('\^image\/\(jpeg\|png\|webp\)\$'\)/);
+  // Ensure storage.rules never calls firestore.get/exists (unsupported on named Firestore databases)
+  assert.equal(/firestore\.(get|exists)\(/.test(storageRules), false);
+
   // Detections list enforces resource.data.ownerId
   assert.match(
     rules,
     /allow list: if isVerifiedOwner\(userId\)\s*&& resource\.data\.ownerId == request\.auth\.uid;/,
   );
 
-  console.log(`All 18 security checks passed against ${path.basename(rulesPath)}.`);
+  console.log(`All 21 security checks passed against ${path.basename(rulesPath)} and storage.rules.`);
 }
 
 runTests();

@@ -25,6 +25,18 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+          // Copy ONNX Runtime Web WASM assets so on-device wildlife inference works offline without CDN
+          const ortSrc = path.resolve(__dirname, 'node_modules/onnxruntime-web/dist');
+          const ortDest = path.resolve(distDir, 'ort');
+          if (fs.existsSync(distDir) && fs.existsSync(ortSrc)) {
+            fs.mkdirSync(ortDest, {recursive: true});
+            for (const file of ['ort-wasm-simd-threaded.wasm', 'ort-wasm-simd-threaded.mjs']) {
+              const from = path.join(ortSrc, file);
+              if (fs.existsSync(from)) {
+                fs.copyFileSync(from, path.join(ortDest, file));
+              }
+            }
+          }
         },
       },
     ],
@@ -32,6 +44,7 @@ export default defineConfig(() => {
     // with HMR disabled cannot split React across mismatched .vite/deps hashes.
     optimizeDeps: {
       include: ['react', 'react-dom', 'react-dom/client', 'lucide-react'],
+      exclude: ['onnxruntime-web'],
     },
     resolve: {
       dedupe: ['react', 'react-dom'],

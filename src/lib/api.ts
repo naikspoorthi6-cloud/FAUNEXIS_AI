@@ -1,9 +1,18 @@
 import type {
+  AnalysisErrorCategory,
+  AnalysisMeta,
   AnalysisResponse,
   ConservationInfo,
   GeocodeSuggestion,
   LiveDetectionHint,
 } from '../types/faunexis';
+import {
+  createInFlightDeduplicator,
+  createTtlCache,
+  parseRetryAfterSeconds,
+  type VisionErrorCode,
+} from './apiResilience';
+import { getCachedAnalysis, saveCachedAnalysis } from './localStore';
 import {
   CONSERVATION_STATUS_META,
   isSafeHttpsUrl,
@@ -15,51 +24,299 @@ import {
 export interface AnalyzeImageRequest {
   imageBase64: string;
   mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+  imageHash?: string;
   liveHints?: LiveDetectionHint[];
+  forceCloud?: boolean;
+}
+
+export interface AnalyzeAnimalResult {
+  analysis: AnalysisResponse;
+  meta: AnalysisMeta;
+}
+
+export class AnalysisRequestError extends Error {
+  readonly category: AnalysisErrorCategory;
+  readonly code: VisionErrorCode;
+  readonly retryAfterSec: number | null;
+  readonly retryAtMs: number | null;
+  readonly canRetry: boolean;
+  readonly fallbackRecommended: boolean;
+  readonly status: number;
+
+  constructor(params: {
+    message: string;
+    category: AnalysisErrorCategory;
+    code: VisionErrorCode;
+    retryAfterSec?: number | null;
+    retryAtMs?: number | null;
+    canRetry?: boolean;
+    fallbackRecommended?: boolean;
+    status?: number;
+  }) {
+    super(params.message);
+    this.name = 'AnalysisRequestError';
+    this.category = params.category;
+    this.code = params.code;
+    this.retryAfterSec = params.retryAfterSec ?? null;
+    this.retryAtMs = params.retryAtMs ?? null;
+    this.canRetry = params.canRetry ?? true;
+    this.fallbackRecommended = params.fallbackRecommended ?? false;
+    this.status = params.status ?? 0;
+  }
+}
+
+const CLIENT_CACHE_TTL_MS = 30 * 60 * 1000;
+const CLIENT_MIN_REQUEST_GAP_MS = 1500;
+
+const clientMemoryCache = createTtlCache<{ analysis: AnalysisResponse; model: string }>(
+  40,
+  CLIENT_CACHE_TTL_MS,
+);
+const clientInFlight = createInFlightDeduplicator<AnalyzeAnimalResult>();
+
+let cloudCooldownUntilMs = 0;
+let cloudCooldownCode: VisionErrorCode = 'QUOTA_EXHAUSTED';
+let cloudCooldownMessage = '';
+let lastNetworkRequestMs = 0;
+
+export function getCloudCooldownState(): {
+  active: boolean;
+  retryAfterSec: number;
+  retryAtMs: number;
+  code: VisionErrorCode;
+} {
+  const now = Date.now();
+  if (cloudCooldownUntilMs <= now) {
+    return { active: false, retryAfterSec: 0, retryAtMs: 0, code: cloudCooldownCode };
+  }
+  return {
+    active: true,
+    retryAfterSec: Math.max(1, Math.ceil((cloudCooldownUntilMs - now) / 1000)),
+    retryAtMs: cloudCooldownUntilMs,
+    code: cloudCooldownCode,
+  };
+}
+
+export function clearClientAnalysisCaches(): void {
+  clientMemoryCache.clear();
+  cloudCooldownUntilMs = 0;
+  cloudCooldownMessage = '';
+}
+
+function mapCodeToCategory(code: VisionErrorCode, status: number): AnalysisErrorCategory {
+  if (code === 'QUOTA_EXHAUSTED') return 'quota';
+  if (code === 'RATE_LIMITED') return 'rate_limit';
+  if (code === 'THROTTLED') return 'throttled';
+  if (code === 'INVALID_IMAGE' || status === 400) return 'invalid_image';
+  if (code === 'NETWORK_ERROR' || code === 'TIMEOUT') return 'network';
+  return 'server';
+}
+
+export async function lookupCachedAnimalAnalysis(
+  imageHash: string,
+): Promise<AnalyzeAnimalResult | null> {
+  if (!imageHash) return null;
+  const mem = clientMemoryCache.get(imageHash);
+  if (mem) {
+    return {
+      analysis: mem.analysis,
+      meta: { engine: 'cloud', cached: true, model: mem.model },
+    };
+  }
+  const stored = await getCachedAnalysis(imageHash);
+  if (stored) {
+    clientMemoryCache.set(imageHash, { analysis: stored.analysis, model: stored.model });
+    return {
+      analysis: stored.analysis,
+      meta: { engine: 'cloud', cached: true, model: stored.model },
+    };
+  }
+  return null;
 }
 
 export async function analyzeAnimalImage(
   payload: AnalyzeImageRequest,
   signal?: AbortSignal,
-): Promise<AnalysisResponse> {
+): Promise<AnalyzeAnimalResult> {
+  const cacheKey = payload.imageHash || '';
+
+  // 1. Check client memory + IndexedDB cache first (instant, zero network/quota cost)
+  if (cacheKey && !payload.forceCloud) {
+    const cached = await lookupCachedAnimalAnalysis(cacheKey);
+    if (cached) return cached;
+  }
+
+  // 2. Offline check (never call fetch when browser knows it is offline)
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    throw new Error(
-      'You are currently offline. Detailed image analysis requires an internet connection, while live camera detection continues to work on-device once loaded.',
-    );
-  }
-
-  let response: Response;
-  try {
-    response = await fetch('/api/analyze-image', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal,
+    throw new AnalysisRequestError({
+      message: 'You are currently offline. Cloud vision requires an internet connection.',
+      category: 'network',
+      code: 'NETWORK_ERROR',
+      fallbackRecommended: true,
     });
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      throw new Error('Analysis was cancelled.');
+  }
+
+  // 3. Respect server-reported cooldown so we do not spam an exhausted API
+  const cooldown = getCloudCooldownState();
+  if (cooldown.active) {
+    throw new AnalysisRequestError({
+      message:
+        cloudCooldownMessage ||
+        `Cloud vision is cooling down after hitting its usage limit. Retry in ${cooldown.retryAfterSec}s.`,
+      category: mapCodeToCategory(cooldown.code, 429),
+      code: cooldown.code,
+      retryAfterSec: cooldown.retryAfterSec,
+      retryAtMs: cooldown.retryAtMs,
+      canRetry: true,
+      fallbackRecommended: true,
+      status: 429,
+    });
+  }
+
+  // 4. Deduplicate concurrent identical requests on the client
+  const dedupeKey = cacheKey || `raw_${payload.imageBase64.length}_${payload.imageBase64.slice(0, 64)}`;
+  if (!clientInFlight.has(dedupeKey)) {
+    const now = Date.now();
+    const gap = now - lastNetworkRequestMs;
+    if (gap < CLIENT_MIN_REQUEST_GAP_MS) {
+      const waitSec = Math.max(1, Math.ceil((CLIENT_MIN_REQUEST_GAP_MS - gap) / 1000));
+      throw new AnalysisRequestError({
+        message: 'Please wait a moment before sending another request.',
+        category: 'throttled',
+        code: 'THROTTLED',
+        retryAfterSec: waitSec,
+        retryAtMs: now + CLIENT_MIN_REQUEST_GAP_MS - gap,
+        canRetry: true,
+        fallbackRecommended: false,
+      });
     }
-    throw new Error(
-      'Could not reach the FAUNEXIS AI analysis service. Please check your connection and try again.',
-    );
+    lastNetworkRequestMs = now;
   }
 
-  let data: unknown;
-  try {
-    data = await response.json();
-  } catch {
-    throw new Error(`Unexpected server response (HTTP ${response.status}).`);
-  }
+  const executeFetch = async (): Promise<AnalyzeAnimalResult> => {
+    let response: Response;
+    try {
+      response = await fetch('/api/analyze-image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageBase64: payload.imageBase64,
+          mimeType: payload.mimeType,
+          liveHints: payload.liveHints,
+        }),
+        signal,
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new AnalysisRequestError({
+          message: 'Analysis was cancelled.',
+          category: 'network',
+          code: 'CANCELLED',
+          canRetry: true,
+          fallbackRecommended: false,
+        });
+      }
+      throw new AnalysisRequestError({
+        message: 'Could not reach the cloud vision service. Check your connection and try again.',
+        category: 'network',
+        code: 'NETWORK_ERROR',
+        canRetry: true,
+        fallbackRecommended: true,
+      });
+    }
 
-  if (!response.ok) {
-    const message =
-      (data as { error?: string })?.error ||
-      `Image analysis failed (HTTP ${response.status}). Please try again.`;
-    throw new Error(message);
-  }
+    let data: Record<string, unknown> | null = null;
+    try {
+      data = (await response.json()) as Record<string, unknown>;
+    } catch {
+      throw new AnalysisRequestError({
+        message: `Unexpected server response (HTTP ${response.status}). Please try again.`,
+        category: 'server',
+        code: 'SERVER_ERROR',
+        canRetry: true,
+        fallbackRecommended: response.status >= 500,
+        status: response.status,
+      });
+    }
 
-  return sanitizeAnalysisResponse(data);
+    if (!response.ok || !data) {
+      const code = (typeof data?.code === 'string' ? data.code : 'SERVER_ERROR') as VisionErrorCode;
+      const headerRetry = parseRetryAfterSeconds(response.headers.get('Retry-After'));
+      const bodyRetry =
+        typeof data?.retryAfterSec === 'number' && Number.isFinite(data.retryAfterSec)
+          ? data.retryAfterSec
+          : null;
+      const retryAfterSec = bodyRetry ?? headerRetry;
+      const retryAtMs =
+        typeof data?.retryAtMs === 'number' && Number.isFinite(data.retryAtMs)
+          ? data.retryAtMs
+          : retryAfterSec !== null
+            ? Date.now() + retryAfterSec * 1000
+            : null;
+      const fallbackRecommended =
+        typeof data?.fallbackRecommended === 'boolean'
+          ? data.fallbackRecommended
+          : response.status === 429 || response.status >= 500;
+      const message =
+        typeof data?.error === 'string'
+          ? data.error
+          : `Image analysis failed (HTTP ${response.status}). Please try again.`;
+
+      if (
+        (code === 'QUOTA_EXHAUSTED' || code === 'RATE_LIMITED' || code === 'MISSING_KEY' || code === 'AUTH_ERROR') &&
+        retryAtMs !== null
+      ) {
+        cloudCooldownUntilMs = Math.max(cloudCooldownUntilMs, retryAtMs);
+        cloudCooldownCode = code;
+        cloudCooldownMessage = message;
+      }
+
+      throw new AnalysisRequestError({
+        message,
+        category: mapCodeToCategory(code, response.status),
+        code,
+        retryAfterSec,
+        retryAtMs,
+        canRetry: code !== 'INVALID_IMAGE',
+        fallbackRecommended,
+        status: response.status,
+      });
+    }
+
+    // Successful cloud call clears any prior cooldown
+    cloudCooldownUntilMs = 0;
+    cloudCooldownMessage = '';
+
+    const rawMeta = (data._meta && typeof data._meta === 'object' ? data._meta : {}) as Record<
+      string,
+      unknown
+    >;
+    const cachedOnServer =
+      Boolean(rawMeta.cached) || response.headers.get('X-Faunexis-Cache') === 'HIT';
+    const model =
+      typeof rawMeta.model === 'string'
+        ? rawMeta.model
+        : response.headers.get('X-Faunexis-Model') || 'gemini-4-hydrogen';
+
+    // Strip runtime _meta before sanitizing so DetectionRecord/Firestore schema remains unchanged
+    const analysis = sanitizeAnalysisResponse(data);
+
+    if (cacheKey) {
+      clientMemoryCache.set(cacheKey, { analysis, model });
+      void saveCachedAnalysis(cacheKey, analysis, model);
+    }
+
+    return {
+      analysis,
+      meta: {
+        engine: 'cloud',
+        cached: cachedOnServer,
+        model,
+      },
+    };
+  };
+
+  return clientInFlight.run(dedupeKey, executeFetch);
 }
 
 export async function fetchConservationInfo(

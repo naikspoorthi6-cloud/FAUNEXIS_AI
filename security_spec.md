@@ -10,10 +10,11 @@
 6. **Path Variable Hardening**: Single-document operations validate IDs with `^[a-zA-Z0-9_\-]+$` and `size() <= 128`.
 7. **Immutable Analysis Outcomes**: Once a `DetectionRecord` is created, its AI fields cannot be altered; only `isSaved`, `userNotes`, and `updatedAt` may change.
 8. **Temporal Integrity**: `createdAt == request.time` on create (immutable thereafter); `updatedAt == request.time` on create and update.
-9. **No Base64 / Unbounded Arrays**: Photos live in browser-local IndexedDB or Firebase Storage (`https://` URLs only on sightings). `animals` is capped at `<= 15`, `animalCount == animals.size()`, and all strings enforce explicit `.size()` bounds.
+9. **No Base64 / Unbounded Arrays**: Photos live in browser-local IndexedDB or Firebase Storage (`https://firebasestorage.googleapis.com/...` URLs only on sightings, max 1000 chars). `animals` is capped at `<= 15`, `animalCount == animals.size()`, and all strings enforce explicit `.size()` bounds.
 10. **Strict Key Allowlists**: Every create checks `hasAll` and `hasOnly`; every update checks `affectedKeys().hasOnly(...)` wrapped inside `isValid[Entity](incoming())`.
 11. **Moderation Integrity**: Newly submitted sightings MUST start with `moderationStatus == 'pending'`, empty `moderationNote`, and `reviewedBy == null`. Only verified administrators (`naikspoorthi6@gmail.com` or `/admins/{uid}`) may transition `moderationStatus` to `approved` or `rejected`. Unapproved sightings are never readable by other users.
 12. **Sensitive Wildlife Location Privacy**: Sightings with `conservationStatus` in `['EW', 'CR', 'EN', 'VU', 'NT']` MUST set `isSensitive == true`, and any sensitive sighting MUST set `locationObfuscated == true` with `uncertaintyRadiusKm >= 10`. Exact coordinates (when provided for sensitive sightings) are isolated in `/sightings/{sightingId}/private/location`, readable only by the reporter or an admin.
+13. **Sighting Photo Binding & Storage Isolation**: On create or when changing `photoUrl`, a non-null `photoUrl` MUST point to this project's Firebase Storage bucket under `sightings/{ownerUid}/{sightingId}.{jpg|jpeg|png|webp}` (with a tokenized download query string). Reporters may retry or replace `photoUrl` on their own `pending` sighting, or attach a missing `photoUrl` (`existing().photoUrl == null`) to an approved sighting which resets `moderationStatus` to `'pending'` for review. `storage.rules` denies bucket listing, restricts direct reads/writes to verified owners/admins, and enforces image MIME types (`image/jpeg`, `image/png`, `image/webp`) and a 5 MB max size.
 
 ## 2. Adversarial Payloads Verified
 
@@ -37,3 +38,6 @@
 | 16 | Unobfuscated Endangered Sighting | `CREATE /sightings/s1` | `conservationStatus: "EN", isSensitive: false` | `PERMISSION_DENIED` |
 | 17 | Public Read of Exact Sensitive Coords | `GET /sightings/s1/private/location` as `bob` | Not owner, not admin | `PERMISSION_DENIED` |
 | 18 | Admin Self-Grant | `CREATE /admins/bob` as `bob` | Writes to `/admins` forbidden | `PERMISSION_DENIED` |
+| 19 | External / Unbound Photo URL | `CREATE /sightings/sgt_1` as `alice` | `photoUrl: "https://evil.example/a.jpg"` or another user's/sighting's path | `PERMISSION_DENIED` |
+| 20 | Unreviewed Photo Swap on Approved Sighting | `UPDATE /sightings/sgt_1` as `alice` | `existing.moderationStatus == 'approved'`, `existing.photoUrl != null`, replacing `photoUrl` | `PERMISSION_DENIED` |
+| 21 | Approved Photo Attach Without Re-Review | `UPDATE /sightings/sgt_1` as `alice` | `existing.photoUrl == null`, attaching `photoUrl` while keeping `moderationStatus: 'approved'` | `PERMISSION_DENIED` |

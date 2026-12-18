@@ -4,7 +4,7 @@ import { Camera, Cloud, LogOut, RefreshCw, ShieldCheck, Trash2 } from 'lucide-re
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 import { FIREBASE_PROJECT_ID, FIRESTORE_DATABASE_ID } from '../lib/firebase';
-import { clearAllLocalPhotos, getLocalPhotoCount } from '../lib/localStore';
+import { clearDetectionLocalPhotos, getDetectionLocalPhotoCount } from '../lib/localStore';
 import type { UserPreferences } from '../types/faunexis';
 
 interface SettingsScreenProps {
@@ -83,7 +83,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   }, [preferences.confidenceThreshold]);
 
   useEffect(() => {
-    void getLocalPhotoCount().then(setPhotoCount);
+    void getDetectionLocalPhotoCount().then(setPhotoCount);
 
     if (navigator.permissions && typeof navigator.permissions.query === 'function') {
       navigator.permissions
@@ -137,7 +137,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const handleClearPhotosOnly = async () => {
     setBusy(true);
     try {
-      await clearAllLocalPhotos();
+      await clearDetectionLocalPhotos();
       setPhotoCount(0);
       onPhotosCleared();
     } finally {
@@ -431,7 +431,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       <ConfirmDialog
         open={confirmClearPhotos}
         title="Delete locally stored photos?"
-        description="Removes cached photographs from this browser while keeping your identification text records intact."
+        description="Removes cached detection scan photographs from this browser while keeping your identification text records and submitted wildlife sighting photographs intact."
         confirmLabel="Delete photos"
         destructive
         busy={busy}
@@ -442,7 +442,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       <ConfirmDialog
         open={confirmClearHistory}
         title="Clear all detection history?"
-        description="Permanently deletes every detection record in your account or browser and removes all stored photographs."
+        description="Permanently deletes every detection record in your account or browser and removes stored scan photographs. Submitted wildlife sighting photographs are preserved."
         confirmLabel="Clear all"
         destructive
         busy={busy}

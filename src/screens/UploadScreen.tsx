@@ -4,22 +4,36 @@ import {
   Camera,
   ImagePlus,
   Loader2,
+  RefreshCw,
   ScanSearch,
   Trash2,
   Upload,
 } from 'lucide-react';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { prepareImageFile, type PreparedImage } from '../lib/imageUtils';
+import type { AnalysisErrorCategory, AnalysisErrorState } from '../types/faunexis';
 
 interface UploadScreenProps {
   analyzing: boolean;
-  analysisError: string | null;
+  analysisStage?: string | null;
+  analysisError: AnalysisErrorState | null;
   pendingImage: PreparedImage | null;
   onSelectImage: (image: PreparedImage | null) => void;
   onAnalyze: (image: PreparedImage) => void;
+  onRetryAnalyze?: (image: PreparedImage) => void;
+  onRunLocalFallback?: (image: PreparedImage) => void;
   onCancelAnalysis: () => void;
   onOpenLiveCamera: () => void;
 }
+
+const ERROR_TITLES: Record<AnalysisErrorCategory, string> = {
+  quota: 'Cloud vision quota reached',
+  rate_limit: 'Temporarily rate-limited',
+  throttled: 'Please slow down briefly',
+  network: 'Connection unavailable',
+  invalid_image: 'Invalid photograph',
+  server: 'Analysis service unavailable',
+};
 
 const ANALYSIS_STAGES = [
   'Validating photograph quality',
@@ -29,10 +43,13 @@ const ANALYSIS_STAGES = [
 
 export const UploadScreen: React.FC<UploadScreenProps> = ({
   analyzing,
+  analysisStage,
   analysisError,
   pendingImage,
   onSelectImage,
   onAnalyze,
+  onRetryAnalyze,
+  onRunLocalFallback,
   onCancelAnalysis,
   onOpenLiveCamera,
 }) => {
@@ -43,6 +60,22 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
   const [preparing, setPreparing] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [stageIndex, setStageIndex] = useState(0);
+  const [cooldownSec, setCooldownSec] = useState(0);
+
+  useEffect(() => {
+    const retryAt = analysisError?.retryAtMs;
+    if (!retryAt || retryAt <= Date.now()) {
+      setCooldownSec(0);
+      return;
+    }
+    const update = () => {
+      const remaining = Math.max(0, Math.ceil((retryAt - Date.now()) / 1000));
+      setCooldownSec(remaining);
+    };
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [analysisError?.retryAtMs]);
 
   useEffect(() => {
     if (!analyzing) {
@@ -83,7 +116,16 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
     void handleFile(file);
   };
 
-  const errorMessage = fileError || analysisError;
+  const activeError: AnalysisErrorState | null = fileError
+    ? {
+        category: 'invalid_image',
+        message: fileError,
+        retryAfterSec: null,
+        retryAtMs: null,
+        canRetry: false,
+        canUseLocalFallback: false,
+      }
+    : analysisError;
 
   return (
     <div className="mx-auto max-w-3xl space-y-6">
@@ -205,7 +247,7 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
                   <Loader2 className="h-5 w-5 shrink-0 animate-spin text-forest-800" aria-hidden="true" />
                   <div>
                     <p className="text-sm font-semibold text-ink-900">Analyzing photograph…</p>
-                    <p className="text-xs text-ink-500">{ANALYSIS_STAGES[stageIndex]}</p>
+                    <p className="text-xs text-ink-500">{analysisStage || ANALYSIS_STAGES[stageIndex]}</p>
                   </div>
                 </div>
                 <button
@@ -217,37 +259,79 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
                 </button>
               </div>
             ) : (
-              <div className="mt-5 flex flex-col gap-3 sm:flex-row">
-                <button
-                  type="button"
-                  disabled={!isOnline}
-                  onClick={() => onAnalyze(pendingImage)}
-                  className="inline-flex min-h-[48px] flex-1 items-center justify-center gap-2 rounded-xl bg-forest-800 px-6 py-2.5 text-sm font-semibold text-white hover:bg-forest-900 disabled:opacity-50 whitespace-nowrap transition-colors"
-                >
-                  <ScanSearch className="h-4 w-4" aria-hidden="true" />
-                  Analyze image
-                </button>
-                <button
-                  type="button"
-                  onClick={() => galleryInputRef.current?.click()}
-                  className="inline-flex min-h-[48px] items-center justify-center rounded-xl border border-line bg-white px-5 py-2.5 text-sm font-medium text-ink-900 hover:bg-forest-50 whitespace-nowrap transition-colors"
-                >
-                  Choose another
-                </button>
+              <div className="mt-5 space-y-2.5">
+                <div className="flex flex-col gap-3 sm:flex-row">
+                  <button
+                    type="button"
+                    onClick={() => onAnalyze(pendingImage)}
+                    className="inline-flex min-h-[48px] flex-1 items-center justify-center gap-2 rounded-xl bg-forest-800 px-6 py-2.5 text-sm font-semibold text-white hover:bg-forest-900 disabled:opacity-50 whitespace-nowrap transition-colors"
+                  >
+                    <ScanSearch className="h-4 w-4" aria-hidden="true" />
+                    {isOnline ? 'Analyze image' : 'Analyze on device'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => galleryInputRef.current?.click()}
+                    className="inline-flex min-h-[48px] items-center justify-center rounded-xl border border-line bg-white px-5 py-2.5 text-sm font-medium text-ink-900 hover:bg-forest-50 whitespace-nowrap transition-colors"
+                  >
+                    Choose another
+                  </button>
+                </div>
+                {!isOnline && (
+                  <p className="text-xs text-ink-500">
+                    Offline mode: previously analyzed images load from cache; new photos use on-device detection when available.
+                  </p>
+                )}
               </div>
             )}
           </div>
         </div>
       )}
 
-      {/* Error Message */}
-      {errorMessage && (
+      {/* Categorized Error Message with Retry */}
+      {activeError && (
         <div
           role="alert"
-          className="flex items-start gap-3 rounded-2xl border border-[#FECACA] bg-[#FEF2F2] px-4 py-3.5 text-sm text-[#7F1D1D]"
+          className={`flex items-start gap-3 rounded-2xl border px-4 py-3.5 text-sm ${
+            activeError.category === 'quota' ||
+            activeError.category === 'rate_limit' ||
+            activeError.category === 'throttled'
+              ? 'border-[#FDE68A] bg-[#FFFBEB] text-[#78350F]'
+              : 'border-[#FECACA] bg-[#FEF2F2] text-[#7F1D1D]'
+          }`}
         >
           <AlertCircle className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
-          <p className="leading-relaxed">{errorMessage}</p>
+          <div className="min-w-0 flex-1 space-y-2.5">
+            <div>
+              <p className="font-semibold">{ERROR_TITLES[activeError.category]}</p>
+              <p className="mt-0.5 leading-relaxed opacity-95">{activeError.message}</p>
+            </div>
+            {pendingImage && !analyzing && (activeError.canRetry || activeError.canUseLocalFallback) && (
+              <div className="flex flex-wrap items-center gap-2">
+                {activeError.canRetry && (
+                  <button
+                    type="button"
+                    disabled={cooldownSec > 0}
+                    onClick={() => (onRetryAnalyze ? onRetryAnalyze(pendingImage) : onAnalyze(pendingImage))}
+                    className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-current/20 bg-white px-3 py-1.5 text-xs font-semibold text-ink-900 hover:bg-forest-50 disabled:opacity-55 tabular-nums transition-colors"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    {cooldownSec > 0 ? `Retry in ${cooldownSec}s` : 'Try again'}
+                  </button>
+                )}
+                {activeError.canUseLocalFallback && onRunLocalFallback && (
+                  <button
+                    type="button"
+                    onClick={() => onRunLocalFallback(pendingImage)}
+                    className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-current/20 bg-white/80 px-3 py-1.5 text-xs font-semibold text-ink-900 hover:bg-white transition-colors"
+                  >
+                    <ScanSearch className="h-3.5 w-3.5" aria-hidden="true" />
+                    Use on-device detection
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       )}
 

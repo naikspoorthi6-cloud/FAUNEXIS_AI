@@ -226,8 +226,9 @@
         },
         "photoUrl": {
           "type": "string",
-          "maxLength": 600,
-          "description": "Optional HTTPS URL from Firebase Storage; never a base64 blob."
+          "maxLength": 1000,
+          "pattern": "^https://firebasestorage\\.googleapis\\.com/v0/b/confident-monolith-9f6vf\\.(firebasestorage\\.app|appspot\\.com)/o/sightings%2F[a-zA-Z0-9_%.\\-/?=&]+$",
+          "description": "Optional HTTPS download URL from Firebase Storage bound to the sighting ID; never a base64 blob."
         },
         "hasLocalPhoto": {
           "type": "boolean"

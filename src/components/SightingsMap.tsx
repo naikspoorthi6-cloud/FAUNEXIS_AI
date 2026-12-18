@@ -7,10 +7,11 @@ import {
   useMap,
   useMapsLibrary,
 } from '@vis.gl/react-google-maps';
-import { Calendar, ImageOff, MapPin, Search, ShieldCheck, X } from 'lucide-react';
+import { Calendar, MapPin, Search, ShieldCheck, X } from 'lucide-react';
 import { formatIsoDate, getConservationTone } from '../lib/formatters';
-import { CONSERVATION_STATUS_META, isSafeImageDisplayUrl } from '../lib/schemaLimits';
+import { CONSERVATION_STATUS_META } from '../lib/schemaLimits';
 import type { SightingReport } from '../types/faunexis';
+import { SightingPhoto } from './SightingPhoto';
 
 const MAPS_API_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined) || '';
 const HAS_MAPS_KEY = Boolean(MAPS_API_KEY) && !MAPS_API_KEY.startsWith('MY_');
@@ -211,7 +212,6 @@ export const SightingsMap: React.FC<SightingsMapProps> = ({
   const [dateTo, setDateTo] = useState('');
   const [onlyProtected, setOnlyProtected] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [brokenPhotos, setBrokenPhotos] = useState<Record<string, boolean>>({});
 
   const filtered = useMemo(() => {
     const q = speciesQuery.trim().toLowerCase();
@@ -239,15 +239,6 @@ export const SightingsMap: React.FC<SightingsMapProps> = ({
   );
 
   const hasActiveFilters = Boolean(speciesQuery.trim() || dateFrom || dateTo || onlyProtected);
-
-  const resolvePhoto = (item: SightingReport): string | null => {
-    if (brokenPhotos[item.id]) return null;
-    if (item.photoUrl && isSafeImageDisplayUrl(item.photoUrl)) return item.photoUrl;
-    if (item.localPhotoDataUrl && isSafeImageDisplayUrl(item.localPhotoDataUrl)) {
-      return item.localPhotoDataUrl;
-    }
-    return null;
-  };
 
   return (
     <div className="space-y-5">
@@ -426,29 +417,18 @@ export const SightingsMap: React.FC<SightingsMapProps> = ({
         <aside className="lg:col-span-4 rounded-2xl border border-line bg-white overflow-hidden">
           {selectedSighting ? (
             (() => {
-              const photo = resolvePhoto(selectedSighting);
               const meta = CONSERVATION_STATUS_META[selectedSighting.conservationStatus];
               const tone = getConservationTone(selectedSighting.conservationStatus);
               return (
                 <div>
-                  <div className="relative aspect-4/3 w-full bg-forest-100/70">
-                    {photo ? (
-                      <img
-                        src={photo}
-                        alt={selectedSighting.animalName}
-                        referrerPolicy="no-referrer"
-                        onError={() =>
-                          setBrokenPhotos((prev) => ({ ...prev, [selectedSighting.id]: true }))
-                        }
-                        className="h-full w-full object-cover"
-                      />
-                    ) : (
-                      <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 text-ink-400">
-                        <ImageOff className="h-6 w-6" aria-hidden="true" />
-                        <span className="text-xs">No shared photo attached</span>
-                      </div>
-                    )}
-                  </div>
+                  <SightingPhoto
+                    photoUrl={selectedSighting.photoUrl}
+                    localPhotoDataUrl={selectedSighting.localPhotoDataUrl}
+                    alt={selectedSighting.animalName}
+                    className="aspect-4/3 w-full"
+                    emptyLabel="No shared photo attached"
+                    showRetryOnError
+                  />
                   <div className="p-5 space-y-3">
                     <div>
                       <h3 className="font-display text-xl font-semibold text-ink-900">
@@ -533,7 +513,6 @@ export const SightingsMap: React.FC<SightingsMapProps> = ({
       {filtered.length > 0 && (
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           {filtered.map((item) => {
-            const photo = resolvePhoto(item);
             const active = selectedSighting?.id === item.id;
             return (
               <button
@@ -544,21 +523,14 @@ export const SightingsMap: React.FC<SightingsMapProps> = ({
                   active ? 'border-forest-800 ring-1 ring-forest-800' : 'border-line hover:border-forest-700/50'
                 }`}
               >
-                <div className="relative aspect-4/3 w-full overflow-hidden bg-forest-100/70">
-                  {photo ? (
-                    <img
-                      src={photo}
-                      alt={item.animalName}
-                      referrerPolicy="no-referrer"
-                      onError={() => setBrokenPhotos((prev) => ({ ...prev, [item.id]: true }))}
-                      className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-                    />
-                  ) : (
-                    <div className="flex h-full w-full items-center justify-center text-ink-400">
-                      <ImageOff className="h-5 w-5" aria-hidden="true" />
-                    </div>
-                  )}
-                </div>
+                <SightingPhoto
+                  photoUrl={item.photoUrl}
+                  localPhotoDataUrl={item.localPhotoDataUrl}
+                  alt={item.animalName}
+                  compact
+                  className="aspect-4/3 w-full"
+                  imgClassName="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                />
                 <div className="p-3.5">
                   <p className="text-sm font-semibold text-ink-900 truncate">{item.animalName}</p>
                   <p className="mt-1 text-xs text-ink-500 truncate">

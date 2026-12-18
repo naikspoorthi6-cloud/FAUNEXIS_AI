@@ -53,15 +53,23 @@ function createFirestoreInstance(): Firestore {
   return getFirestore(app, firebaseConfig.firestoreDatabaseId);
 }
 
-export const db = createFirestoreInstance();
-export const auth = getAuth(app);
-export const storage = getStorage(app);
-export const googleProvider = new GoogleAuthProvider();
-googleProvider.setCustomParameters({ prompt: 'select_account' });
-
 export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
 export const FIRESTORE_DATABASE_ID = firebaseConfig.firestoreDatabaseId;
+export const FIREBASE_STORAGE_BUCKET = (firebaseConfig.storageBucket || '').trim();
+export const FIREBASE_STORAGE_CONSOLE_URL = `https://console.firebase.google.com/project/${FIREBASE_PROJECT_ID}/storage`;
+export const FIREBASE_STORAGE_RULES_CONSOLE_URL = `https://console.firebase.google.com/project/${FIREBASE_PROJECT_ID}/storage/rules`;
 export const ADMIN_BOOTSTRAP_EMAIL = 'naikspoorthi6@gmail.com';
+
+export const db = createFirestoreInstance();
+export const auth = getAuth(app);
+export const storage = FIREBASE_STORAGE_BUCKET
+  ? getStorage(app, `gs://${FIREBASE_STORAGE_BUCKET}`)
+  : getStorage(app);
+// Prevent Firebase Storage SDK from silently retrying missing-bucket/offline errors for 10 minutes
+storage.maxUploadRetryTime = 15_000;
+storage.maxOperationRetryTime = 10_000;
+export const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export enum OperationType {
   CREATE = 'create',
@@ -158,9 +166,9 @@ export function formatFirestoreUserError(error: unknown): string {
     return 'Cloud database daily quota was reached. Quota resets at midnight Pacific time; your local history remains available on this device.';
   }
   if (text.toLowerCase().includes('permission') || text.includes('insufficient')) {
-    return `Permission denied while accessing cloud history${detail}. Please sign out and sign back in with your verified Google account.`;
+    return `Permission denied while accessing Firestore${detail}. Please sign out and sign back in with your verified Google account.`;
   }
-  return `Could not sync with cloud storage${detail}. ${text.slice(0, 140)}`;
+  return `Could not update Firestore${detail}. ${text.slice(0, 140)}`;
 }
 
 let connectionChecked = false;

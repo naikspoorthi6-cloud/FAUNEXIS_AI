@@ -66,6 +66,47 @@ export interface AnalysisResponse {
   animals: IdentifiedAnimal[];
 }
 
+export type AnalysisEngine = 'cloud' | 'local-fallback';
+
+/** Ranked candidate species from the on-device wildlife classifier (runtime-only, not persisted to Firestore). */
+export interface SpeciesCandidate {
+  commonName: string;
+  scientificName: string;
+  category: BiologicalCategory;
+  /** Calibrated integer 1..100 confidence estimate (not a guarantee). */
+  confidencePct: number;
+}
+
+/** Runtime-only provenance metadata (never persisted to Firestore). */
+export interface AnalysisMeta {
+  engine: AnalysisEngine;
+  cached: boolean;
+  model?: string;
+  fallbackReason?: string;
+  retryAfterSec?: number | null;
+  retryAtMs?: number | null;
+  speciesCatalogSize?: number;
+  verificationLevel?: 'cloud-ai' | 'local-estimate';
+  candidatesByAnimalId?: Record<string, SpeciesCandidate[]>;
+}
+
+export type AnalysisErrorCategory =
+  | 'quota'
+  | 'rate_limit'
+  | 'network'
+  | 'invalid_image'
+  | 'server'
+  | 'throttled';
+
+export interface AnalysisErrorState {
+  category: AnalysisErrorCategory;
+  message: string;
+  retryAfterSec: number | null;
+  retryAtMs: number | null;
+  canRetry: boolean;
+  canUseLocalFallback: boolean;
+}
+
 export interface DetectionRecord {
   id: string;
   ownerId: string;

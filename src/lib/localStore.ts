@@ -1,21 +1,37 @@
 import {
   DEFAULT_PREFERENCES,
+  type AnalysisResponse,
   type DetectionRecord,
   type UserPreferences,
 } from '../types/faunexis';
-import { sanitizePreferences } from './schemaLimits';
+import { sanitizeAnalysisResponse, sanitizePreferences } from './schemaLimits';
 
 const DB_NAME = 'faunexis_local_v1';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_PHOTOS = 'photos';
 const STORE_RECORDS = 'local_records';
+const STORE_ANALYSIS_CACHE = 'analysis_cache';
 const PREFS_KEY = 'faunexis_preferences_v1';
+const ANALYSIS_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const ANALYSIS_CACHE_MAX_ENTRIES = 60;
+export const SIGHTING_PHOTO_PREFIX = 'sighting_';
+
+export function isSightingPhotoKey(id: string): boolean {
+  return id.startsWith(SIGHTING_PHOTO_PREFIX);
+}
 
 interface StoredPhoto {
   id: string;
   thumbnailDataUrl: string;
   imageDataUrl: string;
   savedAtMs: number;
+}
+
+export interface CachedAnalysisEntry {
+  hash: string;
+  analysis: AnalysisResponse;
+  model: string;
+  cachedAtMs: number;
 }
 
 let dbPromise: Promise<IDBDatabase> | null = null;
@@ -34,6 +50,9 @@ function openDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_RECORDS)) {
         db.createObjectStore(STORE_RECORDS, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(STORE_ANALYSIS_CACHE)) {
+        db.createObjectStore(STORE_ANALYSIS_CACHE, { keyPath: 'hash' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -119,6 +138,33 @@ export async function clearAllLocalPhotos(): Promise<void> {
   }
 }
 
+/**
+ * Clears locally cached detection/scan photos without deleting wildlife sighting
+ * photographs (keyed with "sighting_"), so pending or saved sighting photos are
+ * never accidentally wiped when clearing detection history.
+ */
+export async function clearDetectionLocalPhotos(): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_PHOTOS, 'readwrite');
+      const store = tx.objectStore(STORE_PHOTOS);
+      const keysReq = store.getAllKeys();
+      keysReq.onsuccess = () => {
+        for (const key of keysReq.result) {
+          if (typeof key === 'string' && !isSightingPhotoKey(key)) {
+            store.delete(key);
+          }
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('Failed to clear detection photos.'));
+    });
+  } catch {
+    // Ignore
+  }
+}
+
 export async function saveGuestRecord(record: DetectionRecord): Promise<void> {
   const { thumbnailDataUrl: _t, imageDataUrl: _i, ...compact } = record;
   await runTx(STORE_RECORDS, 'readwrite', (store) => store.put(compact));
@@ -175,5 +221,73 @@ export async function getLocalPhotoCount(): Promise<number> {
     return await runTx<number>(STORE_PHOTOS, 'readonly', (store) => store.count());
   } catch {
     return 0;
+  }
+}
+
+export async function getDetectionLocalPhotoCount(): Promise<number> {
+  try {
+    const keys = await runTx<IDBValidKey[]>(STORE_PHOTOS, 'readonly', (store) => store.getAllKeys());
+    return keys.filter((k) => typeof k === 'string' && !isSightingPhotoKey(k)).length;
+  } catch {
+    return 0;
+  }
+}
+
+export async function getCachedAnalysis(hash: string): Promise<CachedAnalysisEntry | null> {
+  if (!hash) return null;
+  try {
+    const entry = await runTx<CachedAnalysisEntry | undefined>(
+      STORE_ANALYSIS_CACHE,
+      'readonly',
+      (store) => store.get(hash),
+    );
+    if (!entry) return null;
+    if (Date.now() - entry.cachedAtMs > ANALYSIS_CACHE_TTL_MS) {
+      await runTx(STORE_ANALYSIS_CACHE, 'readwrite', (store) => store.delete(hash)).catch(() => {});
+      return null;
+    }
+    return {
+      ...entry,
+      analysis: sanitizeAnalysisResponse(entry.analysis),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveCachedAnalysis(
+  hash: string,
+  analysis: AnalysisResponse,
+  model: string,
+): Promise<void> {
+  if (!hash) return;
+  try {
+    const entry: CachedAnalysisEntry = {
+      hash,
+      analysis: sanitizeAnalysisResponse(analysis),
+      model,
+      cachedAtMs: Date.now(),
+    };
+    await runTx(STORE_ANALYSIS_CACHE, 'readwrite', (store) => store.put(entry));
+    const all = await runTx<CachedAnalysisEntry[]>(STORE_ANALYSIS_CACHE, 'readonly', (store) =>
+      store.getAll(),
+    );
+    if (all.length > ANALYSIS_CACHE_MAX_ENTRIES) {
+      const sorted = all.sort((a, b) => a.cachedAtMs - b.cachedAtMs);
+      const excess = sorted.slice(0, all.length - ANALYSIS_CACHE_MAX_ENTRIES);
+      for (const item of excess) {
+        await runTx(STORE_ANALYSIS_CACHE, 'readwrite', (store) => store.delete(item.hash));
+      }
+    }
+  } catch {
+    // Ignore cache write errors in restricted storage modes
+  }
+}
+
+export async function clearAnalysisCache(): Promise<void> {
+  try {
+    await runTx(STORE_ANALYSIS_CACHE, 'readwrite', (store) => store.clear());
+  } catch {
+    // Ignore
   }
 }

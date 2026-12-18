@@ -26,7 +26,8 @@ import {
 import { db, handleFirestoreError, OperationType } from './firebase';
 import {
   clearAllGuestRecords,
-  clearAllLocalPhotos,
+  clearDetectionLocalPhotos,
+  clearAnalysisCache,
   deleteGuestRecord,
   deleteLocalPhoto,
   getAllLocalPhotosMap,
@@ -333,7 +334,8 @@ export async function clearAllDetectionHistory(
     }
   }
   await clearAllGuestRecords();
-  await clearAllLocalPhotos();
+  await clearDetectionLocalPhotos();
+  await clearAnalysisCache();
 }
 
 export interface SyncGuestResult {

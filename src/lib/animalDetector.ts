@@ -70,15 +70,10 @@ export async function loadAnimalDetector(
   return loadingPromise;
 }
 
-export async function detectAnimalsInVideo(
-  video: HTMLVideoElement,
-  model: ObjectDetection,
-  minScore = 0.35,
-): Promise<RawAnimalDetection[]> {
-  if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
-    return [];
-  }
-  const predictions: DetectedObject[] = await model.detect(video, 20, minScore);
+function filterAnimalPredictions(
+  predictions: DetectedObject[],
+  minScore: number,
+): RawAnimalDetection[] {
   const animals: RawAnimalDetection[] = [];
 
   for (const pred of predictions) {
@@ -97,4 +92,25 @@ export async function detectAnimalsInVideo(
   }
 
   return animals.sort((a, b) => b.confidence - a.confidence);
+}
+
+export async function detectAnimalsInVideo(
+  video: HTMLVideoElement,
+  model: ObjectDetection,
+  minScore = 0.35,
+): Promise<RawAnimalDetection[]> {
+  if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+    return [];
+  }
+  const predictions: DetectedObject[] = await model.detect(video, 20, minScore);
+  return filterAnimalPredictions(predictions, minScore);
+}
+
+export async function detectAnimalsInImage(
+  source: HTMLImageElement | HTMLCanvasElement,
+  model: ObjectDetection,
+  minScore = 0.35,
+): Promise<RawAnimalDetection[]> {
+  const predictions: DetectedObject[] = await model.detect(source, 15, minScore);
+  return filterAnimalPredictions(predictions, minScore);
 }
