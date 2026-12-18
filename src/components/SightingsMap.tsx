@@ -7,7 +7,7 @@ import {
   useMap,
   useMapsLibrary,
 } from '@vis.gl/react-google-maps';
-import { Calendar, MapPin, Search, ShieldCheck, X } from 'lucide-react';
+import { AlertCircle, Calendar, ImagePlus, Loader2, MapPin, Search, ShieldCheck, Upload, X } from 'lucide-react';
 import { formatIsoDate, getConservationTone } from '../lib/formatters';
 import { CONSERVATION_STATUS_META } from '../lib/schemaLimits';
 import type { SightingReport } from '../types/faunexis';
@@ -196,16 +196,41 @@ export const LocationPickerMap: React.FC<LocationPickerMapProps> = ({
   );
 };
 
+interface MapPhotoError {
+  message: string;
+  detail?: string;
+}
+
 interface SightingsMapProps {
   sightings: SightingReport[];
   loading: boolean;
   onReportClick: () => void;
+  currentUserUid?: string | null;
+  isVerifiedUser?: boolean;
+  isAdmin?: boolean;
+  photoBusyId?: string | null;
+  photoBusyStage?: 'uploading' | 'saving' | null;
+  recoveringAll?: boolean;
+  photoErrors?: Record<string, MapPhotoError>;
+  onRetryPhoto?: (sighting: SightingReport) => void;
+  onReuploadPhoto?: (sighting: SightingReport) => void;
+  onSignIn?: () => void;
 }
 
 export const SightingsMap: React.FC<SightingsMapProps> = ({
   sightings,
   loading,
   onReportClick,
+  currentUserUid = null,
+  isVerifiedUser = false,
+  isAdmin = false,
+  photoBusyId = null,
+  photoBusyStage = null,
+  recoveringAll = false,
+  photoErrors = {},
+  onRetryPhoto,
+  onReuploadPhoto,
+  onSignIn,
 }) => {
   const [speciesQuery, setSpeciesQuery] = useState('');
   const [dateFrom, setDateFrom] = useState('');
@@ -419,6 +444,12 @@ export const SightingsMap: React.FC<SightingsMapProps> = ({
             (() => {
               const meta = CONSERVATION_STATUS_META[selectedSighting.conservationStatus];
               const tone = getConservationTone(selectedSighting.conservationStatus);
+              const isOwner = Boolean(currentUserUid && selectedSighting.reporterId === currentUserUid);
+              const canRepairPhoto = Boolean(
+                !selectedSighting.photoUrl && isVerifiedUser && (isOwner || isAdmin) && onReuploadPhoto,
+              );
+              const isPhotoBusy = photoBusyId === selectedSighting.id;
+              const selectedPhotoError = photoErrors[selectedSighting.id];
               return (
                 <div>
                   <SightingPhoto
@@ -426,7 +457,11 @@ export const SightingsMap: React.FC<SightingsMapProps> = ({
                     localPhotoDataUrl={selectedSighting.localPhotoDataUrl}
                     alt={selectedSighting.animalName}
                     className="aspect-4/3 w-full"
-                    emptyLabel="No shared photo attached"
+                    emptyLabel={
+                      selectedSighting.hasLocalPhoto
+                        ? 'Photo not uploaded to cloud yet'
+                        : 'No shared photo attached'
+                    }
                     showRetryOnError
                   />
                   <div className="p-5 space-y-3">
@@ -462,6 +497,94 @@ export const SightingsMap: React.FC<SightingsMapProps> = ({
                         </span>
                       </div>
                     </dl>
+
+                    {canRepairPhoto && (
+                      <div className="space-y-2 rounded-xl border border-[#FDE68A] bg-[#FFFBEB] px-3 py-2.5 text-xs text-[#78350F]">
+                        <p className="leading-relaxed">
+                          {selectedSighting.localPhotoDataUrl
+                            ? 'This photograph is stored only on this device. Upload it so everyone can see it on the Community map.'
+                            : selectedSighting.hasLocalPhoto
+                              ? 'The original photograph was submitted before cloud storage was active (or on another device/browser) and is not yet in cloud storage.'
+                              : 'No photograph is linked to this sighting yet.'}
+                          {!isAdmin
+                            ? ' Uploading a photo will return this sighting to Pending review.'
+                            : ''}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {selectedSighting.localPhotoDataUrl && onRetryPhoto && (
+                            <button
+                              type="button"
+                              disabled={recoveringAll || Boolean(photoBusyId)}
+                              onClick={() => onRetryPhoto(selectedSighting)}
+                              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-[#78350F] px-3 py-1 text-xs font-semibold text-white hover:bg-[#5C280B] disabled:opacity-50"
+                            >
+                              {isPhotoBusy ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                              )}
+                              {isPhotoBusy
+                                ? photoBusyStage === 'saving'
+                                  ? 'Saving…'
+                                  : 'Uploading…'
+                                : 'Upload saved photo'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={recoveringAll || Boolean(photoBusyId)}
+                            onClick={() => onReuploadPhoto?.(selectedSighting)}
+                            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[#F59E0B]/60 bg-white px-3 py-1 text-xs font-semibold text-[#78350F] hover:bg-[#FEF3C7] disabled:opacity-50"
+                          >
+                            {isPhotoBusy && !selectedSighting.localPhotoDataUrl ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <ImagePlus className="h-3.5 w-3.5" aria-hidden="true" />
+                            )}
+                            {selectedSighting.localPhotoDataUrl
+                              ? 'Replace photo'
+                              : selectedSighting.hasLocalPhoto
+                                ? 'Re-upload photo'
+                                : 'Attach photo'}
+                          </button>
+                        </div>
+                        {selectedPhotoError && (
+                          <div
+                            role="alert"
+                            className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-2.5 py-2 text-[11px] leading-relaxed text-[#7F1D1D] space-y-1"
+                          >
+                            <p className="flex items-start gap-1.5">
+                              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                              <span>{selectedPhotoError.message}</span>
+                            </p>
+                            {selectedPhotoError.detail && (
+                              <p className="pl-5 font-mono text-[10px] opacity-85 break-all">
+                                {selectedPhotoError.detail}
+                              </p>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {!selectedSighting.photoUrl && !canRepairPhoto && selectedSighting.hasLocalPhoto && (
+                      <p className="text-xs leading-relaxed text-ink-500">
+                        This sighting’s photograph has not been uploaded to cloud storage yet.
+                        {!currentUserUid && onSignIn && (
+                          <>
+                            {' '}
+                            <button
+                              type="button"
+                              onClick={onSignIn}
+                              className="font-semibold text-forest-800 underline underline-offset-2 hover:text-forest-900"
+                            >
+                              Sign in
+                            </button>{' '}
+                            if you are the reporter or admin to upload it.
+                          </>
+                        )}
+                      </p>
+                    )}
 
                     {selectedSighting.locationObfuscated && (
                       <div className="flex items-start gap-2 rounded-xl border border-[#FDE68A] bg-[#FFFBEB] px-3 py-2 text-xs text-[#78350F]">

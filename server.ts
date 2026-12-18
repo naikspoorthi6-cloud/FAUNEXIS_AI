@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI } from '@google/genai';
@@ -31,7 +32,24 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_SIGHTING_PHOTO_BYTES = 5 * 1024 * 1024;
 const MIN_IMAGE_BYTES = 100;
+const ADMIN_BOOTSTRAP_EMAIL = 'naikspoorthi6@gmail.com';
+const SIGHTING_ID_PATTERN = /^sgt_[a-zA-Z0-9_\-]{4,120}$/;
+const FIREBASE_UID_PATTERN = /^[a-zA-Z0-9_\-]{1,128}$/;
+const IMAGEKIT_ENDPOINT_PATTERN = /^https:\/\/ik\.imagekit\.io\/[a-zA-Z0-9_\-]+$/;
+const IMAGEKIT_FILE_ID_PATTERN = /^[a-zA-Z0-9_\-]{1,180}$/;
+
+const FIREBASE_APPLET_CONFIG = (() => {
+  try {
+    const raw = fs.readFileSync(path.resolve(__dirname, 'firebase-applet-config.json'), 'utf8');
+    return JSON.parse(raw) as { projectId?: string; storageBucket?: string };
+  } catch {
+    return {} as { projectId?: string; storageBucket?: string };
+  }
+})();
+const FIREBASE_PROJECT_ID = (FIREBASE_APPLET_CONFIG.projectId || '').trim();
+const FIREBASE_STORAGE_BUCKET = (FIREBASE_APPLET_CONFIG.storageBucket || '').trim();
 
 const RATE_WINDOW_MS = 60_000;
 const TAXON_NAME_PATTERN = /^[\p{L}\s'\-().]+$/u;
@@ -54,6 +72,9 @@ const analyzeBurstLimiter = createRateLimiter(60, RATE_WINDOW_MS);
 const analyzeUpstreamLimiter = createRateLimiter(12, RATE_WINDOW_MS);
 const conservationLimiter = createRateLimiter(60, RATE_WINDOW_MS);
 const geocodeLimiter = createRateLimiter(30, RATE_WINDOW_MS);
+const photoUploadLimiter = createRateLimiter(20, RATE_WINDOW_MS);
+const photoDeleteLimiter = createRateLimiter(30, RATE_WINDOW_MS);
+const storageStatusLimiter = createRateLimiter(40, RATE_WINDOW_MS);
 
 const analysisCache = createTtlCache<{ analysis: AnalysisResponse; model: string }>(
   120,
@@ -80,6 +101,451 @@ function matchesImageSignature(buf: Buffer, mimeType: string): boolean {
     );
   }
   return false;
+}
+
+function cleanEnvSecret(raw: string | undefined, envName: string): string {
+  let value = (raw || '').replace(/[\u200B-\u200D\uFEFF\r\n]/g, '').trim();
+  const prefixRe = new RegExp(`^${envName}\\s*=\\s*`, 'i');
+  if (prefixRe.test(value)) {
+    value = value.replace(prefixRe, '').trim();
+  }
+  for (let i = 0; i < 2; i += 1) {
+    if (
+      (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+      (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+    ) {
+      value = value.slice(1, -1).trim();
+    } else {
+      break;
+    }
+  }
+  return value;
+}
+
+function getImageKitConfig(): {
+  configured: boolean;
+  privateKey: string;
+  urlEndpoint: string;
+  configError: string | null;
+} {
+  const rawKey = cleanEnvSecret(process.env.IMAGEKIT_PRIVATE_KEY, 'IMAGEKIT_PRIVATE_KEY').replace(/:+$/, '');
+  const rawEndpoint = cleanEnvSecret(process.env.IMAGEKIT_URL_ENDPOINT, 'IMAGEKIT_URL_ENDPOINT');
+  const hasKey =
+    Boolean(rawKey) &&
+    !rawKey.startsWith('MY_') &&
+    !rawKey.startsWith('YOUR_') &&
+    !rawKey.startsWith('private_your');
+  const hasEndpoint =
+    Boolean(rawEndpoint) &&
+    !rawEndpoint.startsWith('MY_') &&
+    !rawEndpoint.startsWith('YOUR_') &&
+    !rawEndpoint.includes('your_imagekit_id');
+  if (!hasKey && !hasEndpoint) {
+    return { configured: false, privateKey: '', urlEndpoint: '', configError: null };
+  }
+  if (!hasKey) {
+    return {
+      configured: false,
+      privateKey: '',
+      urlEndpoint: rawEndpoint,
+      configError: 'IMAGEKIT_PRIVATE_KEY is missing in server environment secrets.',
+    };
+  }
+  if (rawKey.startsWith('public_')) {
+    return {
+      configured: false,
+      privateKey: '',
+      urlEndpoint: '',
+      configError:
+        'IMAGEKIT_PRIVATE_KEY starts with "public_". Paste your Private Key (starts with "private_") from ImageKit Developer Options > API Keys.',
+    };
+  }
+  if (/^https?:\/\//i.test(rawKey) || /^ik\.imagekit\.io/i.test(rawKey)) {
+    return {
+      configured: false,
+      privateKey: '',
+      urlEndpoint: '',
+      configError:
+        'IMAGEKIT_PRIVATE_KEY looks like a URL endpoint. Put your URL endpoint in IMAGEKIT_URL_ENDPOINT and your Private Key (starts with "private_") in IMAGEKIT_PRIVATE_KEY.',
+    };
+  }
+  if (!rawKey.startsWith('private_')) {
+    return {
+      configured: false,
+      privateKey: '',
+      urlEndpoint: '',
+      configError:
+        'IMAGEKIT_PRIVATE_KEY does not start with "private_". In ImageKit Developer Options > API Keys, click the copy button next to Private Key (it starts with "private_") and paste it into Settings > Secrets.',
+    };
+  }
+  if (!hasEndpoint) {
+    return {
+      configured: false,
+      privateKey: '',
+      urlEndpoint: '',
+      configError: 'IMAGEKIT_URL_ENDPOINT is missing (expected https://ik.imagekit.io/<your_id>).',
+    };
+  }
+  if (rawEndpoint.includes('<') || rawEndpoint.includes('>')) {
+    return {
+      configured: false,
+      privateKey: '',
+      urlEndpoint: '',
+      configError:
+        'IMAGEKIT_URL_ENDPOINT still contains angle brackets (like <your_id>). Replace it with your actual URL endpoint from ImageKit Developer Options > API Keys, without < or >.',
+    };
+  }
+  if (rawEndpoint.startsWith('public_') || rawEndpoint.startsWith('private_')) {
+    return {
+      configured: false,
+      privateKey: '',
+      urlEndpoint: '',
+      configError:
+        'IMAGEKIT_URL_ENDPOINT contains an ImageKit API key instead of a URL endpoint. Copy the URL endpoint starting with https://ik.imagekit.io/ from Developer Options > API Keys.',
+    };
+  }
+
+  let candidate = rawEndpoint.replace(/\/+$/, '');
+  if (/^ik\.imagekit\.io(?:\/|$)/i.test(candidate)) {
+    candidate = `https://${candidate}`;
+  } else if (/^http:\/\/ik\.imagekit\.io(?:\/|$)/i.test(candidate)) {
+    candidate = `https://${candidate.slice('http://'.length)}`;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    const PLACEHOLDER_IDS = new Set([
+      'none',
+      'null',
+      'undefined',
+      'test',
+      'testing',
+      'placeholder',
+      'example',
+      'changeme',
+      'todo',
+      'false',
+      'true',
+      'empty',
+      'na',
+      'n_a',
+      'your_id',
+      'your-id',
+      'imagekit_id',
+      'default',
+    ]);
+    const bareId =
+      /^[a-zA-Z0-9_\-]{3,64}$/.test(rawEndpoint) && !PLACEHOLDER_IDS.has(rawEndpoint.toLowerCase());
+    if (bareId) {
+      const normalized = `https://ik.imagekit.io/${rawEndpoint}`;
+      return { configured: true, privateKey: rawKey, urlEndpoint: normalized, configError: null };
+    }
+    return {
+      configured: false,
+      privateKey: '',
+      urlEndpoint: '',
+      configError:
+        'IMAGEKIT_URL_ENDPOINT is not a valid URL. Paste the exact URL endpoint starting with https://ik.imagekit.io/ from ImageKit Developer Options > API Keys.',
+    };
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (host === 'ik.imagekit.io') {
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (segments.length === 0) {
+      return {
+        configured: false,
+        privateKey: '',
+        urlEndpoint: '',
+        configError:
+          'IMAGEKIT_URL_ENDPOINT is missing your ImageKit ID after https://ik.imagekit.io/. Copy the full URL endpoint from Developer Options > API Keys.',
+      };
+    }
+    if (segments.length > 1 || parsed.search || parsed.hash) {
+      return {
+        configured: false,
+        privateKey: '',
+        urlEndpoint: '',
+        configError:
+          'IMAGEKIT_URL_ENDPOINT includes an extra folder path or query string. Use only https://ik.imagekit.io/<your_id>.',
+      };
+    }
+    const normalized = `https://ik.imagekit.io/${segments[0]}`;
+    if (!IMAGEKIT_ENDPOINT_PATTERN.test(normalized)) {
+      return {
+        configured: false,
+        privateKey: '',
+        urlEndpoint: '',
+        configError:
+          'IMAGEKIT_URL_ENDPOINT contains unexpected characters in the ImageKit ID. Expected https://ik.imagekit.io/<your_id>.',
+      };
+    }
+    return { configured: true, privateKey: rawKey, urlEndpoint: normalized, configError: null };
+  }
+
+  if (host === 'imagekit.io' || host.endsWith('.imagekit.io')) {
+    return {
+      configured: false,
+      privateKey: '',
+      urlEndpoint: '',
+      configError:
+        'IMAGEKIT_URL_ENDPOINT points to the ImageKit dashboard instead of your image delivery endpoint. Copy the URL starting with https://ik.imagekit.io/ from Developer Options > API Keys.',
+    };
+  }
+
+  return {
+    configured: false,
+    privateKey: '',
+    urlEndpoint: '',
+    configError:
+      'IMAGEKIT_URL_ENDPOINT must use the host https://ik.imagekit.io/<your_id> (from ImageKit Developer Options > API Keys).',
+  };
+}
+
+const GOOGLE_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+let cachedGoogleCerts: { certs: Record<string, string>; fetchedAtMs: number; expiresAtMs: number } | null = null;
+
+async function getGoogleFirebaseCerts(forceRefresh = false): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (cachedGoogleCerts && !forceRefresh && now < cachedGoogleCerts.expiresAtMs) {
+    return cachedGoogleCerts.certs;
+  }
+  if (cachedGoogleCerts && forceRefresh && now - cachedGoogleCerts.fetchedAtMs < 30_000) {
+    return cachedGoogleCerts.certs;
+  }
+  const res = await fetch(GOOGLE_CERTS_URL, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(7_000),
+  });
+  if (!res.ok) {
+    if (cachedGoogleCerts) return cachedGoogleCerts.certs;
+    throw new Error(`Could not fetch Firebase signing certificates (HTTP ${res.status}).`);
+  }
+  const certs = (await res.json()) as Record<string, string>;
+  const cc = res.headers.get('cache-control') || '';
+  const maxAgeMatch = /max-age=(\d+)/i.exec(cc);
+  const maxAgeSec = maxAgeMatch ? Math.min(86_400, Math.max(60, Number(maxAgeMatch[1]))) : 3_600;
+  cachedGoogleCerts = { certs, fetchedAtMs: now, expiresAtMs: now + maxAgeSec * 1000 };
+  return certs;
+}
+
+function decodeBase64UrlJson<T>(segment: string): T | null {
+  try {
+    const padded = segment.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (segment.length % 4)) % 4);
+    return JSON.parse(Buffer.from(padded, 'base64').toString('utf8')) as T;
+  } catch {
+    return null;
+  }
+}
+
+interface VerifiedFirebaseUser {
+  uid: string;
+  email: string | null;
+  isBootstrapAdmin: boolean;
+}
+
+async function verifyFirebaseBearerToken(
+  authHeader: string | undefined,
+): Promise<{ user: VerifiedFirebaseUser | null; status: number; error: string }> {
+  if (!FIREBASE_PROJECT_ID) {
+    return { user: null, status: 503, error: 'Firebase project configuration is missing on the server.' };
+  }
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return { user: null, status: 401, error: 'Sign in with a verified Google account to upload photographs.' };
+  }
+  const token = authHeader.slice('Bearer '.length).trim();
+  const parts = token.split('.');
+  if (parts.length !== 3 || parts.some((p) => !p)) {
+    return { user: null, status: 401, error: 'Invalid authentication token format.' };
+  }
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = decodeBase64UrlJson<{ alg?: unknown; kid?: unknown }>(headerB64);
+  const payload = decodeBase64UrlJson<{
+    aud?: unknown;
+    iss?: unknown;
+    sub?: unknown;
+    exp?: unknown;
+    iat?: unknown;
+    auth_time?: unknown;
+    email?: unknown;
+    email_verified?: unknown;
+  }>(payloadB64);
+  if (!header || !payload || header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
+    return { user: null, status: 401, error: 'Unsupported or malformed authentication token.' };
+  }
+
+  let certs: Record<string, string>;
+  try {
+    certs = await getGoogleFirebaseCerts(false);
+    if (!certs[header.kid]) {
+      certs = await getGoogleFirebaseCerts(true);
+    }
+  } catch (err) {
+    console.warn('[auth] Cert fetch failed:', err instanceof Error ? err.message : err);
+    return { user: null, status: 503, error: 'Could not verify your sign-in session right now. Please retry.' };
+  }
+
+  const certPem = certs[header.kid];
+  if (typeof certPem !== 'string') {
+    return { user: null, status: 401, error: 'Authentication token key is not recognized. Please sign in again.' };
+  }
+
+  try {
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${headerB64}.${payloadB64}`);
+    verifier.end();
+    const sigPad = sigB64.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (sigB64.length % 4)) % 4);
+    const validSig = verifier.verify(certPem, Buffer.from(sigPad, 'base64'));
+    if (!validSig) {
+      return { user: null, status: 401, error: 'Authentication token signature is invalid.' };
+    }
+  } catch {
+    return { user: null, status: 401, error: 'Could not verify authentication token signature.' };
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const expectedIssuer = `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`;
+  if (payload.aud !== FIREBASE_PROJECT_ID || payload.iss !== expectedIssuer) {
+    return { user: null, status: 401, error: 'Authentication token does not belong to this project.' };
+  }
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
+    return { user: null, status: 401, error: 'Your sign-in session has expired. Please retry or sign in again.' };
+  }
+  if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) {
+    return { user: null, status: 401, error: 'Authentication token issue time is invalid.' };
+  }
+  if (payload.auth_time !== undefined && (typeof payload.auth_time !== 'number' || payload.auth_time > nowSec + 300)) {
+    return { user: null, status: 401, error: 'Authentication time claim is invalid.' };
+  }
+  if (typeof payload.sub !== 'string' || !FIREBASE_UID_PATTERN.test(payload.sub)) {
+    return { user: null, status: 401, error: 'Authentication token subject is invalid.' };
+  }
+  if (payload.email_verified !== true) {
+    return { user: null, status: 403, error: 'A verified Google email address is required to upload photographs.' };
+  }
+
+  const email = typeof payload.email === 'string' ? payload.email : null;
+  return {
+    user: {
+      uid: payload.sub,
+      email,
+      isBootstrapAdmin: Boolean(email && email.toLowerCase() === ADMIN_BOOTSTRAP_EMAIL.toLowerCase()),
+    },
+    status: 200,
+    error: '',
+  };
+}
+
+let cachedBucketProbe: { checkedAtMs: number; ready: boolean; httpStatus: number | null } | null = null;
+const BUCKET_PROBE_CACHE_MS = 60_000;
+
+let cachedImageKitProbe: {
+  checkedAtMs: number;
+  cacheKey: string;
+  ok: boolean | null;
+  httpStatus: number | null;
+  endpointMismatch: boolean;
+} | null = null;
+
+async function probeImageKitAuthServerSide(
+  privateKey: string,
+  urlEndpoint: string,
+  forceRefresh = false,
+): Promise<{ ok: boolean | null; httpStatus: number | null; endpointMismatch: boolean }> {
+  const cacheKey = crypto
+    .createHash('sha256')
+    .update(`${privateKey}|${urlEndpoint}`)
+    .digest('hex')
+    .slice(0, 16);
+  const now = Date.now();
+  if (
+    cachedImageKitProbe &&
+    cachedImageKitProbe.cacheKey === cacheKey &&
+    !forceRefresh &&
+    now - cachedImageKitProbe.checkedAtMs < BUCKET_PROBE_CACHE_MS
+  ) {
+    return {
+      ok: cachedImageKitProbe.ok,
+      httpStatus: cachedImageKitProbe.httpStatus,
+      endpointMismatch: cachedImageKitProbe.endpointMismatch,
+    };
+  }
+  try {
+    const basicAuth = Buffer.from(`${privateKey}:`).toString('base64');
+    const res = await fetch('https://api.imagekit.io/v1/files?limit=1', {
+      method: 'GET',
+      headers: { Authorization: `Basic ${basicAuth}` },
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (res.status === 401 || res.status === 403) {
+      cachedImageKitProbe = {
+        checkedAtMs: now,
+        cacheKey,
+        ok: false,
+        httpStatus: res.status,
+        endpointMismatch: false,
+      };
+      return { ok: false, httpStatus: res.status, endpointMismatch: false };
+    }
+    if (!res.ok) {
+      cachedImageKitProbe = {
+        checkedAtMs: now,
+        cacheKey,
+        ok: null,
+        httpStatus: res.status,
+        endpointMismatch: false,
+      };
+      return { ok: null, httpStatus: res.status, endpointMismatch: false };
+    }
+    let endpointMismatch = false;
+    const files = (await res.json().catch(() => null)) as Array<{ url?: unknown }> | null;
+    if (Array.isArray(files) && files.length > 0 && typeof files[0]?.url === 'string') {
+      try {
+        const sampleUrl = new URL(files[0].url);
+        if (sampleUrl.hostname.toLowerCase() === 'ik.imagekit.io') {
+          const sampleId = sampleUrl.pathname.split('/').filter(Boolean)[0] || '';
+          const configuredId = new URL(urlEndpoint).pathname.split('/').filter(Boolean)[0] || '';
+          if (sampleId && configuredId && sampleId !== configuredId) {
+            endpointMismatch = true;
+          }
+        }
+      } catch {
+        // Ignore unparseable sample URL
+      }
+    }
+    const ok = !endpointMismatch;
+    cachedImageKitProbe = { checkedAtMs: now, cacheKey, ok, httpStatus: res.status, endpointMismatch };
+    return { ok, httpStatus: res.status, endpointMismatch };
+  } catch {
+    return { ok: null, httpStatus: null, endpointMismatch: false };
+  }
+}
+
+async function probeFirebaseBucketServerSide(forceRefresh = false): Promise<{
+  ready: boolean;
+  httpStatus: number | null;
+}> {
+  if (!FIREBASE_STORAGE_BUCKET) return { ready: false, httpStatus: null };
+  const now = Date.now();
+  if (cachedBucketProbe && !forceRefresh && now - cachedBucketProbe.checkedAtMs < BUCKET_PROBE_CACHE_MS) {
+    return { ready: cachedBucketProbe.ready, httpStatus: cachedBucketProbe.httpStatus };
+  }
+  try {
+    const url = `https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(FIREBASE_STORAGE_BUCKET)}/o?maxResults=1`;
+    const res = await fetch(url, { method: 'GET', signal: AbortSignal.timeout(5_000) });
+    // An active bucket with allow list: if false returns HTTP 403 (or 200/401); 404 means bucket does not exist.
+    const body = res.status === 400 ? (await res.text().catch(() => '')).toLowerCase() : '';
+    const notSetup = res.status === 400 && body.includes('not been set up properly');
+    const ready = res.status !== 404 && !notSetup;
+    cachedBucketProbe = { checkedAtMs: now, ready, httpStatus: res.status };
+    return { ready, httpStatus: res.status };
+  } catch {
+    return { ready: false, httpStatus: null };
+  }
 }
 
 function stripHtmlTags(raw: string): string {
@@ -505,14 +971,288 @@ async function startServer() {
     const mapsKey = process.env.VITE_GOOGLE_MAPS_API_KEY || process.env.GOOGLE_MAPS_API_KEY || '';
     const mapsConfigured = Boolean(mapsKey) && !mapsKey.startsWith('MY_');
     const iucnTokenConfigured = Boolean((process.env.IUCN_API_TOKEN || '').trim());
+    const ik = getImageKitConfig();
     const recovery = visionBreaker.getEarliestRecovery(VISION_MODELS);
+    const ikReady = ik.configured && cachedImageKitProbe?.ok !== false;
     res.json({
       ok: true,
       geminiConfigured,
       mapsConfigured,
       iucnTokenConfigured,
+      imagekitConfigured: ikReady,
+      storageProvider: ikReady ? 'imagekit' : cachedBucketProbe?.ready ? 'firebase' : 'unconfigured',
       visionCooldownUntilMs: recovery.allOpen ? recovery.openUntilMs : null,
     });
+  });
+
+  app.get('/api/storage-status', async (req, res) => {
+    const limitDecision = storageStatusLimiter(req.ip || 'unknown');
+    if (!limitDecision.allowed) {
+      res.setHeader('Retry-After', String(limitDecision.retryAfterSec));
+      res.status(429).json({ error: 'Too many storage status checks.' });
+      return;
+    }
+    const refresh = req.query.refresh === '1';
+    const ik = getImageKitConfig();
+    if (ik.configured) {
+      const authProbe = await probeImageKitAuthServerSide(ik.privateKey, ik.urlEndpoint, refresh);
+      if (authProbe.ok === false) {
+        res.json({
+          provider: 'unconfigured',
+          imagekitConfigured: false,
+          imagekitAuthVerified: !authProbe.endpointMismatch ? false : true,
+          imagekitConfigError: authProbe.endpointMismatch
+            ? 'IMAGEKIT_URL_ENDPOINT does not match the ImageKit account for IMAGEKIT_PRIVATE_KEY. Copy the full URL endpoint (https://ik.imagekit.io/<your_id>) from Developer Options > API Keys.'
+            : 'ImageKit rejected IMAGEKIT_PRIVATE_KEY (HTTP ' +
+              String(authProbe.httpStatus) +
+              '). Confirm you copied the exact Private Key (starts with "private_") from Developer Options > API Keys.',
+          firebaseBucketReady: false,
+          firebaseBucket: FIREBASE_STORAGE_BUCKET,
+          firebaseHttpStatus: null,
+        });
+        return;
+      }
+      res.json({
+        provider: 'imagekit',
+        imagekitConfigured: true,
+        imagekitAuthVerified: authProbe.ok,
+        imagekitConfigError: null,
+        firebaseBucketReady: false,
+        firebaseBucket: FIREBASE_STORAGE_BUCKET,
+        firebaseHttpStatus: null,
+      });
+      return;
+    }
+    const probe = await probeFirebaseBucketServerSide(refresh);
+    res.json({
+      provider: probe.ready ? 'firebase' : 'unconfigured',
+      imagekitConfigured: false,
+      imagekitAuthVerified: false,
+      imagekitConfigError: ik.configError,
+      firebaseBucketReady: probe.ready,
+      firebaseBucket: FIREBASE_STORAGE_BUCKET,
+      firebaseHttpStatus: probe.httpStatus,
+    });
+  });
+
+  app.post('/api/sightings/upload-photo', async (req, res) => {
+    try {
+      const authResult = await verifyFirebaseBearerToken(req.headers.authorization);
+      if (!authResult.user) {
+        res.status(authResult.status).json({
+          error: authResult.error,
+          code: authResult.status === 401 ? 'UNAUTHENTICATED' : authResult.status === 403 ? 'UNAUTHORIZED' : 'SERVER_ERROR',
+        });
+        return;
+      }
+      const user = authResult.user;
+
+      const limitDecision = photoUploadLimiter(`${user.uid}:${req.ip || 'unknown'}`);
+      if (!limitDecision.allowed) {
+        res.setHeader('Retry-After', String(limitDecision.retryAfterSec));
+        res.status(429).json({
+          error: 'Too many photo uploads in a short window. Please wait a moment and retry.',
+          code: 'THROTTLED',
+        });
+        return;
+      }
+
+      const ik = getImageKitConfig();
+      if (!ik.configured) {
+        res.status(503).json({
+          error:
+            ik.configError ||
+            'ImageKit is not configured on the server. Add IMAGEKIT_PRIVATE_KEY and IMAGEKIT_URL_ENDPOINT in Settings > Secrets, or enable Firebase Cloud Storage.',
+          code: 'STORAGE_NOT_CONFIGURED',
+        });
+        return;
+      }
+
+      const payload = req.body as Record<string, unknown> | null;
+      if (!payload || typeof payload !== 'object') {
+        res.status(400).json({ error: 'Invalid upload request body.', code: 'INVALID_IMAGE' });
+        return;
+      }
+      const sightingId = typeof payload.sightingId === 'string' ? payload.sightingId.trim() : '';
+      if (!SIGHTING_ID_PATTERN.test(sightingId)) {
+        res.status(400).json({ error: 'Invalid sighting identifier.', code: 'INVALID_IMAGE' });
+        return;
+      }
+
+      const mimeType = typeof payload.mimeType === 'string' ? payload.mimeType.trim().toLowerCase() : '';
+      const rawImage = typeof payload.imageBase64 === 'string' ? payload.imageBase64.trim() : '';
+      if (!ALLOWED_MIME_TYPES.has(mimeType)) {
+        res.status(400).json({ error: 'Only JPEG, PNG, or WebP images are supported.', code: 'INVALID_IMAGE' });
+        return;
+      }
+      const cleanBase64 = rawImage.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '').replace(/\s+/g, '');
+      if (!cleanBase64 || !/^[A-Za-z0-9+/=]+$/.test(cleanBase64)) {
+        res.status(400).json({ error: 'Invalid base64 image payload.', code: 'INVALID_IMAGE' });
+        return;
+      }
+      const byteLength = Math.floor((cleanBase64.length * 3) / 4);
+      if (byteLength < MIN_IMAGE_BYTES || byteLength > MAX_SIGHTING_PHOTO_BYTES) {
+        res.status(400).json({ error: 'Photograph must be between 100 bytes and 5 MB.', code: 'INVALID_IMAGE' });
+        return;
+      }
+      const imageBytes = Buffer.from(cleanBase64, 'base64');
+      if (!matchesImageSignature(imageBytes, mimeType)) {
+        res.status(400).json({ error: 'File bytes do not match the declared image format.', code: 'INVALID_IMAGE' });
+        return;
+      }
+
+      const ext = mimeType === 'image/png' ? 'png' : mimeType === 'image/webp' ? 'webp' : 'jpg';
+      const folder = `/faunexis/sightings/${user.uid}`;
+      const form = new FormData();
+      form.append('file', `data:${mimeType};base64,${cleanBase64}`);
+      form.append('fileName', `${sightingId}.${ext}`);
+      form.append('folder', folder);
+      form.append('useUniqueFileName', 'true');
+      form.append('isPrivateFile', 'false');
+
+      const basicAuth = Buffer.from(`${ik.privateKey}:`).toString('base64');
+      const uploadRes = await fetch('https://upload.imagekit.io/api/v1/files/upload', {
+        method: 'POST',
+        headers: { Authorization: `Basic ${basicAuth}` },
+        body: form,
+        signal: AbortSignal.timeout(20_000),
+      });
+      const uploadBody = (await uploadRes.json().catch(() => null)) as {
+        url?: unknown;
+        fileId?: unknown;
+        message?: unknown;
+      } | null;
+
+      if (!uploadRes.ok) {
+        const msg = typeof uploadBody?.message === 'string' ? uploadBody.message.slice(0, 180) : `HTTP ${uploadRes.status}`;
+        console.warn('[/api/sightings/upload-photo] ImageKit rejected upload:', uploadRes.status, msg);
+        const mappedStatus = uploadRes.status === 401 || uploadRes.status === 403 ? 502 : uploadRes.status >= 400 && uploadRes.status < 500 ? 400 : 502;
+        res.status(mappedStatus).json({
+          error:
+            uploadRes.status === 401 || uploadRes.status === 403
+              ? 'ImageKit rejected the configured IMAGEKIT_PRIVATE_KEY. Verify it in Settings > Secrets.'
+              : `ImageKit upload failed (${msg}).`,
+          code: uploadRes.status === 401 || uploadRes.status === 403 ? 'UNAUTHORIZED' : uploadRes.status === 429 ? 'QUOTA_EXCEEDED' : 'NETWORK',
+          httpStatus: uploadRes.status,
+          serverMessage: msg,
+        });
+        return;
+      }
+
+      const returnedUrl = typeof uploadBody?.url === 'string' ? uploadBody.url.trim() : '';
+      const returnedFileId = typeof uploadBody?.fileId === 'string' ? uploadBody.fileId.trim() : '';
+      const expectedEndpoint = ik.urlEndpoint.toLowerCase();
+      const expectedPathPrefix = `${folder}/${sightingId}`;
+      const returnedEndpointMatches = returnedUrl.toLowerCase().startsWith(expectedEndpoint);
+      const returnedAfterEndpoint = returnedEndpointMatches ? returnedUrl.slice(expectedEndpoint.length) : '';
+      const urlValid =
+        returnedUrl.length > 0 &&
+        returnedUrl.length <= 1000 &&
+        returnedEndpointMatches &&
+        returnedAfterEndpoint.startsWith(expectedPathPrefix) &&
+        /^(_[a-zA-Z0-9_\-]+)?\.(jpg|jpeg|png|webp)(\?[a-zA-Z0-9_%.\-&=]+)?$/.test(
+          returnedAfterEndpoint.slice(expectedPathPrefix.length),
+        );
+
+      if (!urlValid || !IMAGEKIT_FILE_ID_PATTERN.test(returnedFileId)) {
+        console.warn('[/api/sightings/upload-photo] ImageKit URL did not match expected endpoint/path.');
+        res.status(502).json({
+          error:
+            'ImageKit returned a URL that does not match IMAGEKIT_URL_ENDPOINT. Confirm IMAGEKIT_PRIVATE_KEY and IMAGEKIT_URL_ENDPOINT belong to the same ImageKit account.',
+          code: 'UNKNOWN',
+        });
+        return;
+      }
+
+      res.json({ url: returnedUrl, fileId: returnedFileId, provider: 'imagekit' });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      const isTimeout = msg.toLowerCase().includes('timeout') || msg.toLowerCase().includes('abort');
+      console.error('[/api/sightings/upload-photo]', msg);
+      res.status(isTimeout ? 504 : 502).json({
+        error: isTimeout
+          ? 'Photo upload timed out waiting for ImageKit. Please retry.'
+          : 'Could not reach ImageKit to upload the photograph. Please retry.',
+        code: isTimeout ? 'TIMEOUT' : 'NETWORK',
+      });
+    }
+  });
+
+  app.delete('/api/sightings/photo', async (req, res) => {
+    try {
+      const authResult = await verifyFirebaseBearerToken(req.headers.authorization);
+      if (!authResult.user) {
+        res.status(authResult.status).json({ error: authResult.error });
+        return;
+      }
+      const user = authResult.user;
+      const limitDecision = photoDeleteLimiter(`${user.uid}:${req.ip || 'unknown'}`);
+      if (!limitDecision.allowed) {
+        res.setHeader('Retry-After', String(limitDecision.retryAfterSec));
+        res.status(429).json({ error: 'Too many delete requests.' });
+        return;
+      }
+
+      const ik = getImageKitConfig();
+      if (!ik.configured) {
+        res.status(503).json({ error: 'ImageKit is not configured.' });
+        return;
+      }
+
+      const rawFileId =
+        typeof req.query.fileId === 'string'
+          ? req.query.fileId.trim()
+          : typeof (req.body as { fileId?: unknown } | null)?.fileId === 'string'
+            ? ((req.body as { fileId: string }).fileId || '').trim()
+            : '';
+      if (!IMAGEKIT_FILE_ID_PATTERN.test(rawFileId)) {
+        res.status(400).json({ error: 'Invalid fileId.' });
+        return;
+      }
+
+      const basicAuth = Buffer.from(`${ik.privateKey}:`).toString('base64');
+      const detailsRes = await fetch(
+        `https://api.imagekit.io/v1/files/${encodeURIComponent(rawFileId)}/details`,
+        {
+          method: 'GET',
+          headers: { Authorization: `Basic ${basicAuth}` },
+          signal: AbortSignal.timeout(8_000),
+        },
+      );
+      if (detailsRes.status === 404) {
+        res.json({ deleted: true, alreadyGone: true });
+        return;
+      }
+      if (!detailsRes.ok) {
+        res.status(502).json({ error: 'Could not verify photo ownership before deletion.' });
+        return;
+      }
+      const details = (await detailsRes.json().catch(() => null)) as { filePath?: unknown } | null;
+      const filePath = typeof details?.filePath === 'string' ? details.filePath : '';
+      const isOwnerPath = filePath.startsWith(`/faunexis/sightings/${user.uid}/`);
+      const isAnySightingPath = filePath.startsWith('/faunexis/sightings/');
+      if (!isOwnerPath && !(user.isBootstrapAdmin && isAnySightingPath)) {
+        res.status(403).json({ error: 'You do not have permission to delete this photograph.' });
+        return;
+      }
+
+      const delRes = await fetch(
+        `https://api.imagekit.io/v1/files/${encodeURIComponent(rawFileId)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Basic ${basicAuth}` },
+          signal: AbortSignal.timeout(8_000),
+        },
+      );
+      if (!delRes.ok && delRes.status !== 404) {
+        res.status(502).json({ error: 'Could not delete photograph from ImageKit.' });
+        return;
+      }
+      res.json({ deleted: true });
+    } catch (err) {
+      console.warn('[/api/sightings/photo DELETE]', err instanceof Error ? err.message : err);
+      res.status(502).json({ error: 'Could not delete photograph right now.' });
+    }
   });
 
   app.get('/api/conservation', async (req, res) => {

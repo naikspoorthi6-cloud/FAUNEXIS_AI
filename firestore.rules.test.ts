@@ -14,6 +14,7 @@ import {
   isSafeSightingPhotoUrl,
   isValidDocumentId,
   isValidIsoDate,
+  isValidSightingPhotoFileId,
   obfuscateCoordinates,
   sanitizeAnalysisResponse,
   SCHEMA_LIMITS,
@@ -184,13 +185,40 @@ function runTests() {
   // Ensure storage.rules never calls firestore.get/exists (unsupported on named Firestore databases)
   assert.equal(/firestore\.(get|exists)\(/.test(storageRules), false);
 
+  // 22. ImageKit URLs are bound to owner UID and sighting ID; foreign/blob/data URLs rejected
+  const validIkUrl =
+    'https://ik.imagekit.io/demo123/faunexis/sightings/alice_1/sgt_abc123_x9K2m.jpg?updatedAt=12345';
+  assert.equal(isSafeSightingPhotoUrl(validIkUrl, 'alice_1', 'sgt_abc123'), true);
+  assert.equal(isSafeSightingPhotoUrl(validIkUrl, 'bob_2', 'sgt_abc123'), false);
+  assert.equal(isSafeSightingPhotoUrl(validIkUrl, 'alice_1', 'sgt_other'), false);
+  assert.equal(isSafeSightingPhotoUrl('blob:https://example.com/123', 'alice_1', 'sgt_abc123'), false);
+  assert.equal(isSafeSightingPhotoUrl('data:image/jpeg;base64,abc', 'alice_1', 'sgt_abc123'), false);
+  assert.equal(
+    isSafeSightingPhotoUrl(
+      'https://ik.imagekit.io/demo123/faunexis/sightings/alice_1/sgt_abc123.evil.jpg',
+      'alice_1',
+      'sgt_abc123',
+    ),
+    false,
+  );
+  assert.match(rules, /ik\\\\\.imagekit\\\\\.io/);
+
+  // 23. Optional photoFileId validation preserves backward compatibility with 21-key docs and blocks traversal
+  assert.equal(isValidSightingPhotoFileId('6762a1b2c3d4e5f6a7b8c9d0'), true);
+  assert.equal(isValidSightingPhotoFileId('sightings/alice_1/sgt_abc123.jpg'), true);
+  assert.equal(isValidSightingPhotoFileId('../secret'), false);
+  assert.equal(isValidSightingPhotoFileId(''), false);
+  assert.equal(isValidSightingPhotoFileId('a'.repeat(201)), false);
+  assert.match(rules, /keys\.size\(\) >= 21\s*&& keys\.size\(\) <= 22/);
+  assert.match(rules, /function isValidSightingPhotoFileId\(val\)/);
+
   // Detections list enforces resource.data.ownerId
   assert.match(
     rules,
     /allow list: if isVerifiedOwner\(userId\)\s*&& resource\.data\.ownerId == request\.auth\.uid;/,
   );
 
-  console.log(`All 21 security checks passed against ${path.basename(rulesPath)} and storage.rules.`);
+  console.log(`All 23 security checks passed against ${path.basename(rulesPath)} and storage.rules.`);
 }
 
 runTests();

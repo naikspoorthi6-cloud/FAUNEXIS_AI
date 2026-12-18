@@ -227,8 +227,14 @@
         "photoUrl": {
           "type": "string",
           "maxLength": 1000,
-          "pattern": "^https://firebasestorage\\.googleapis\\.com/v0/b/confident-monolith-9f6vf\\.(firebasestorage\\.app|appspot\\.com)/o/sightings%2F[a-zA-Z0-9_%.\\-/?=&]+$",
-          "description": "Optional HTTPS download URL from Firebase Storage bound to the sighting ID; never a base64 blob."
+          "pattern": "^(https://firebasestorage\\.googleapis\\.com/v0/b/confident-monolith-9f6vf\\.(firebasestorage\\.app|appspot\\.com)/o/sightings%2F[a-zA-Z0-9_%.\\-/?=&]+|https://ik\\.imagekit\\.io/[a-zA-Z0-9_\\-]+/faunexis/sightings/[a-zA-Z0-9_%.\\-/?=&]+)$",
+          "description": "Optional HTTPS download URL from Firebase Storage or ImageKit bound to the sighting ID; never a base64 or blob URL."
+        },
+        "photoFileId": {
+          "type": "string",
+          "maxLength": 200,
+          "pattern": "^[a-zA-Z0-9_\\-./]+$",
+          "description": "Optional cloud storage file identifier (ImageKit fileId or Firebase Storage object path) for safe cleanup and replacement."
         },
         "hasLocalPhoto": {
           "type": "boolean"

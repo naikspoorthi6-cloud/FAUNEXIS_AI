@@ -50,6 +50,8 @@ export const SCHEMA_LIMITS = {
   sightingLocationMaxLength: 140,
   sightingDescriptionMaxLength: 800,
   sightingPhotoUrlMaxLength: 1000,
+  sightingPhotoFileIdMaxLength: 200,
+  sightingPhotoFileIdPattern: /^[a-zA-Z0-9_\-./]+$/,
   sightingModerationNoteMaxLength: 400,
   standardUncertaintyKm: 2,
   sensitiveUncertaintyKm: 15,
@@ -161,14 +163,28 @@ export function isSafeHttpsUrl(value: unknown): value is string {
 
 export function isSafeImageDisplayUrl(value: unknown): value is string {
   if (typeof value !== 'string' || value.length === 0) return false;
-  if (/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(value)) {
+  if (/^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(value)) {
     return true;
   }
   return isSafeHttpsUrl(value);
 }
 
-const SIGHTING_STORAGE_URL_RE =
+const FIREBASE_SIGHTING_URL_RE =
   /^https:\/\/firebasestorage\.googleapis\.com\/v0\/b\/confident-monolith-9f6vf\.(firebasestorage\.app|appspot\.com)\/o\/sightings%2F[a-zA-Z0-9_%.\-/?=&]+$/;
+
+const IMAGEKIT_SIGHTING_URL_RE =
+  /^https:\/\/ik\.imagekit\.io\/[a-zA-Z0-9_\-]+\/faunexis\/sightings\/[a-zA-Z0-9_%.\-/?=&]+$/;
+
+export function isValidSightingPhotoFileId(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > SCHEMA_LIMITS.sightingPhotoFileIdMaxLength) {
+    return false;
+  }
+  return SCHEMA_LIMITS.sightingPhotoFileIdPattern.test(value) && !value.includes('..');
+}
+
+export function isImageKitSightingUrl(value: unknown): value is string {
+  return typeof value === 'string' && IMAGEKIT_SIGHTING_URL_RE.test(value);
+}
 
 export function isSafeSightingPhotoUrl(
   value: unknown,
@@ -178,13 +194,23 @@ export function isSafeSightingPhotoUrl(
   if (typeof value !== 'string' || value.length === 0 || value.length > SCHEMA_LIMITS.sightingPhotoUrlMaxLength) {
     return false;
   }
-  if (!SIGHTING_STORAGE_URL_RE.test(value)) return false;
+  const isFirebase = FIREBASE_SIGHTING_URL_RE.test(value);
+  const isImageKit = IMAGEKIT_SIGHTING_URL_RE.test(value);
+  if (!isFirebase && !isImageKit) return false;
+
   if (expectedOwnerUid && expectedSightingId) {
-    const encodedPrefix = `/o/sightings%2F${encodeURIComponent(expectedOwnerUid)}%2F${encodeURIComponent(expectedSightingId)}.`;
-    const idx = value.indexOf(encodedPrefix);
+    if (isFirebase) {
+      const encodedPrefix = `/o/sightings%2F${encodeURIComponent(expectedOwnerUid)}%2F${encodeURIComponent(expectedSightingId)}.`;
+      const idx = value.indexOf(encodedPrefix);
+      if (idx === -1) return false;
+      const suffix = value.slice(idx + encodedPrefix.length);
+      return /^(jpg|jpeg|png|webp)\?[a-zA-Z0-9_%.\-&=]+$/.test(suffix);
+    }
+    const ikPrefix = `/faunexis/sightings/${encodeURIComponent(expectedOwnerUid)}/${encodeURIComponent(expectedSightingId)}`;
+    const idx = value.indexOf(ikPrefix);
     if (idx === -1) return false;
-    const suffix = value.slice(idx + encodedPrefix.length);
-    return /^(jpg|jpeg|png|webp)\?[a-zA-Z0-9_%.\-&=]+$/.test(suffix);
+    const suffix = value.slice(idx + ikPrefix.length);
+    return /^(_[a-zA-Z0-9_\-]+)?\.(jpg|jpeg|png|webp)(\?[a-zA-Z0-9_%.\-&=]+)?$/.test(suffix);
   }
   return true;
 }

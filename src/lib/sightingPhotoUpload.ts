@@ -2,6 +2,7 @@ import { computeBackoffMs, createInFlightDeduplicator } from './apiResilience';
 import { isSafeSightingPhotoUrl } from './schemaLimits';
 
 export type StorageUploadErrorCode =
+  | 'STORAGE_NOT_CONFIGURED'
   | 'BUCKET_NOT_FOUND'
   | 'BUCKET_NOT_SETUP'
   | 'UNAUTHORIZED'
@@ -19,7 +20,7 @@ export interface StorageUploadError {
   code: StorageUploadErrorCode;
   retryable: boolean;
   setupRequired: boolean;
-  setupTarget?: 'storage' | 'rules';
+  setupTarget?: 'imagekit' | 'storage' | 'rules';
   message: string;
   rawCode?: string;
   httpStatus?: number;
@@ -30,6 +31,8 @@ export interface StorageUploadError {
 export interface StorageUploadOutcome {
   uploaded: boolean;
   photoUrl: string | null;
+  photoFileId: string | null;
+  provider?: 'imagekit' | 'firebase' | null;
   error: StorageUploadError | null;
 }
 
@@ -229,6 +232,21 @@ export function classifyStorageError(
     };
   }
 
+  if (code === 'storage_not_configured' || code === 'storage/not-configured') {
+    const custom = message && !lower.includes('[object object]') ? message.trim() : '';
+    const bucketLabel = options?.bucket ? ` (${options.bucket})` : '';
+    return {
+      ...meta,
+      code: 'STORAGE_NOT_CONFIGURED',
+      retryable: false,
+      setupRequired: true,
+      setupTarget: 'imagekit',
+      message:
+        custom ||
+        `No cloud photo storage is active yet — Firebase Storage bucket${bucketLabel} is not enabled (HTTP 404). Add free ImageKit credentials (IMAGEKIT_PRIVATE_KEY and IMAGEKIT_URL_ENDPOINT) in AI Studio Settings > Secrets, or enable Firebase Storage in Firebase Console, then click Retry upload.`,
+    };
+  }
+
   if (
     code === 'storage/bucket-not-found' ||
     code === 'storage/project-not-found' ||
@@ -247,7 +265,7 @@ export function classifyStorageError(
       retryable: false,
       setupRequired: true,
       setupTarget: 'storage',
-      message: `Firebase Storage is not enabled yet for this project — the storage bucket${bucketLabel} does not exist (HTTP 404). Open Firebase Console > Storage, click Get started, publish the project storage.rules file, then click Retry upload.`,
+      message: `Firebase Storage is not enabled yet for this project — the storage bucket${bucketLabel} does not exist (HTTP 404). Either add free ImageKit keys (IMAGEKIT_PRIVATE_KEY and IMAGEKIT_URL_ENDPOINT) in AI Studio Settings > Secrets, or open Firebase Console > Storage, click Get started, publish storage.rules, then click Retry upload.`,
     };
   }
 
@@ -349,6 +367,7 @@ export function getCachedBucketUnavailableError(nowMs = Date.now()): StorageUplo
 
 export function markBucketUnavailable(error: StorageUploadError, nowMs = Date.now()): void {
   if (
+    error.code === 'STORAGE_NOT_CONFIGURED' ||
     error.code === 'BUCKET_NOT_FOUND' ||
     error.code === 'BUCKET_NOT_SETUP' ||
     error.code === 'UNAUTHORIZED'
@@ -361,13 +380,17 @@ export function clearBucketUnavailableState(): void {
   bucketUnavailableState = null;
 }
 
+export type UploadAttemptResult =
+  | string
+  | { url: string; fileId: string | null; provider: 'imagekit' | 'firebase' };
+
 export interface RetryUploadOptions {
   dedupeKey: string;
   expectedOwnerUid: string;
   expectedSightingId: string;
   bucket?: string;
   storagePath?: string;
-  performAttempt: (attempt: number) => Promise<string>;
+  performAttempt: (attempt: number) => Promise<UploadAttemptResult>;
   maxRetries?: number;
   baseDelayMs?: number;
   force?: boolean;
@@ -410,7 +433,7 @@ export function runDedupedUploadWithRetry(options: RetryUploadOptions): Promise<
   } else {
     const cached = getCachedBucketUnavailableError(nowFn());
     if (cached) {
-      return Promise.resolve({ uploaded: false, photoUrl: null, error: cached });
+      return Promise.resolve({ uploaded: false, photoUrl: null, photoFileId: null, provider: null, error: cached });
     }
   }
 
@@ -424,26 +447,33 @@ export function runDedupedUploadWithRetry(options: RetryUploadOptions): Promise<
         return {
           uploaded: false,
           photoUrl: null,
+          photoFileId: null,
+          provider: null,
           error: classifyStorageError(new Error('offline'), { isOffline: true, bucket, storagePath }),
         };
       }
       try {
-        const downloadUrl = await performAttempt(attempt);
+        const attemptRes = await performAttempt(attempt);
+        const downloadUrl = typeof attemptRes === 'string' ? attemptRes : attemptRes.url;
+        const photoFileId = typeof attemptRes === 'string' ? (storagePath ?? null) : attemptRes.fileId;
+        const provider = typeof attemptRes === 'string' ? 'firebase' : attemptRes.provider;
         if (!isSafeSightingPhotoUrl(downloadUrl, expectedOwnerUid, expectedSightingId)) {
           return {
             uploaded: false,
             photoUrl: null,
+            photoFileId: null,
+            provider: null,
             error: {
               code: 'UNKNOWN',
               retryable: false,
               setupRequired: false,
-              message: 'Firebase Storage returned an unexpected download URL. Please retry upload.',
+              message: 'Cloud storage returned an unexpected download URL. Please retry upload.',
               detail: buildErrorDetail({ bucket, storagePath }),
             },
           };
         }
         clearBucketUnavailableState();
-        return { uploaded: true, photoUrl: downloadUrl, error: null };
+        return { uploaded: true, photoUrl: downloadUrl, photoFileId, provider, error: null };
       } catch (err) {
         let classified = classifyStorageError(err, {
           isOffline: isOffline(),
@@ -468,12 +498,13 @@ export function runDedupedUploadWithRetry(options: RetryUploadOptions): Promise<
         lastError = classified;
 
         if (
+          classified.code === 'STORAGE_NOT_CONFIGURED' ||
           classified.code === 'BUCKET_NOT_FOUND' ||
           classified.code === 'BUCKET_NOT_SETUP' ||
           classified.code === 'UNAUTHORIZED'
         ) {
           markBucketUnavailable(classified, nowFn());
-          return { uploaded: false, photoUrl: null, error: classified };
+          return { uploaded: false, photoUrl: null, photoFileId: null, provider: null, error: classified };
         }
         if (classified.code === 'UNAUTHENTICATED' && !retriedAuth) {
           retriedAuth = true;
@@ -482,7 +513,7 @@ export function runDedupedUploadWithRetry(options: RetryUploadOptions): Promise<
           continue;
         }
         if (!classified.retryable || attempt >= maxRetries) {
-          return { uploaded: false, photoUrl: null, error: classified };
+          return { uploaded: false, photoUrl: null, photoFileId: null, provider: null, error: classified };
         }
         attempt += 1;
         const delayMs = computeBackoffMs(attempt, null, baseDelayMs, 5000, jitterFn);
@@ -493,6 +524,8 @@ export function runDedupedUploadWithRetry(options: RetryUploadOptions): Promise<
     return {
       uploaded: false,
       photoUrl: null,
+      photoFileId: null,
+      provider: null,
       error: lastError ?? classifyStorageError(new Error('Upload failed'), { bucket, storagePath }),
     };
   });

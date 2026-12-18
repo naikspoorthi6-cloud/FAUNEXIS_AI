@@ -45,10 +45,11 @@ import {
   clampString,
   generateSafeId,
   getTodayIsoDate,
-  isSafeHttpsUrl,
+  isImageKitSightingUrl,
   isSafeSightingPhotoUrl,
   isSensitiveConservationStatus,
   isValidIsoDate,
+  isValidSightingPhotoFileId,
   normalizeConservationCode,
   obfuscateCoordinates,
   SCHEMA_LIMITS,
@@ -59,6 +60,7 @@ import {
   classifyStorageError,
   extractStoragePathFromDownloadUrl,
   getCachedBucketUnavailableError,
+  markBucketUnavailable,
   runDedupedUploadWithRetry,
   type StorageUploadError,
   type StorageUploadOutcome,
@@ -66,9 +68,59 @@ import {
 
 export type { StorageUploadError, StorageUploadOutcome } from './sightingPhotoUpload';
 
+export const IMAGEKIT_KEYS_CONSOLE_URL = 'https://imagekit.io/dashboard/developer/api-keys';
+
+export interface CloudStorageStatus {
+  provider: 'imagekit' | 'firebase' | 'unconfigured';
+  imagekitConfigured: boolean;
+  imagekitConfigError: string | null;
+  firebaseBucketReady: boolean;
+  firebaseBucket: string;
+  firebaseHttpStatus: number | null;
+}
+
 const MAX_SIGHTING_UPLOAD_BYTES = 1_500_000;
 const STORAGE_INACTIVITY_TIMEOUT_MS = 20_000;
 const BUCKET_PROBE_TIMEOUT_MS = 6_000;
+const STORAGE_STATUS_CACHE_MS = 60_000;
+
+let cachedStorageStatus: { fetchedAtMs: number; status: CloudStorageStatus } | null = null;
+
+export async function getCloudStorageStatus(forceRefresh = false): Promise<CloudStorageStatus | null> {
+  if (typeof fetch !== 'function') return null;
+  const now = Date.now();
+  if (cachedStorageStatus && !forceRefresh && now - cachedStorageStatus.fetchedAtMs < STORAGE_STATUS_CACHE_MS) {
+    return cachedStorageStatus.status;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), BUCKET_PROBE_TIMEOUT_MS);
+  try {
+    const res = await fetch(`/api/storage-status${forceRefresh ? '?refresh=1' : ''}`, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as Partial<CloudStorageStatus>;
+    if (data.provider !== 'imagekit' && data.provider !== 'firebase' && data.provider !== 'unconfigured') {
+      return null;
+    }
+    const status: CloudStorageStatus = {
+      provider: data.provider,
+      imagekitConfigured: Boolean(data.imagekitConfigured),
+      imagekitConfigError: typeof data.imagekitConfigError === 'string' ? data.imagekitConfigError : null,
+      firebaseBucketReady: Boolean(data.firebaseBucketReady),
+      firebaseBucket: typeof data.firebaseBucket === 'string' ? data.firebaseBucket : FIREBASE_STORAGE_BUCKET,
+      firebaseHttpStatus: typeof data.firebaseHttpStatus === 'number' ? data.firebaseHttpStatus : null,
+    };
+    cachedStorageStatus = { fetchedAtMs: now, status };
+    return status;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function timestampToMs(val: unknown): number {
   if (val instanceof Timestamp) return val.toMillis();
@@ -97,7 +149,19 @@ function mapDocToSighting(
   const moderationStatus: SightingModerationStatus =
     statusRaw === 'approved' || statusRaw === 'rejected' ? statusRaw : 'pending';
   const conservationStatus = normalizeConservationCode(data.conservationStatus);
-  const photoUrl = isSafeHttpsUrl(data.photoUrl) ? data.photoUrl : null;
+  const rawPhotoUrl = typeof data.photoUrl === 'string' ? data.photoUrl.trim() : '';
+  const photoUrl = isSafeSightingPhotoUrl(rawPhotoUrl) ? rawPhotoUrl : null;
+  const photoFileId = isValidSightingPhotoFileId(data.photoFileId) ? data.photoFileId : null;
+  const hasLocalFlag = Boolean(localPhotoUrl || data.hasLocalPhoto);
+  const photoIssue: SightingReport['photoIssue'] = photoUrl
+    ? null
+    : rawPhotoUrl
+      ? 'invalid_url'
+      : localPhotoUrl
+        ? 'local_only'
+        : data.hasLocalPhoto
+          ? 'missing'
+          : null;
 
   return {
     id,
@@ -109,7 +173,8 @@ function mapDocToSighting(
     generalLocation: String(data.generalLocation ?? ''),
     description: typeof data.description === 'string' ? data.description : '',
     photoUrl,
-    hasLocalPhoto: Boolean(localPhotoUrl || data.hasLocalPhoto),
+    photoFileId,
+    hasLocalPhoto: hasLocalFlag,
     conservationStatus,
     isSensitive: Boolean(data.isSensitive),
     locationObfuscated: Boolean(data.locationObfuscated),
@@ -126,6 +191,7 @@ function mapDocToSighting(
     createdAtMs: timestampToMs(data.createdAt),
     updatedAtMs: timestampToMs(data.updatedAt),
     localPhotoDataUrl: localPhotoUrl,
+    photoIssue,
   };
 }
 
@@ -319,23 +385,129 @@ async function deleteStorageObjectQuietly(pathOrUrl: string | null | undefined):
   }
 }
 
+async function deleteCloudPhotoQuietly(
+  photoUrl: string | null | undefined,
+  photoFileId: string | null | undefined,
+  user?: User | null,
+): Promise<void> {
+  if (photoUrl && isImageKitSightingUrl(photoUrl)) {
+    if (!photoFileId || !user || typeof fetch !== 'function') return;
+    try {
+      const token = await user.getIdToken();
+      await fetch(`/api/sightings/photo?fileId=${encodeURIComponent(photoFileId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+    } catch {
+      // Ignore cleanup errors
+    }
+    return;
+  }
+  await deleteStorageObjectQuietly(photoUrl || photoFileId);
+}
+
+async function blobToBase64(blob: Blob): Promise<string> {
+  const buf = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+async function uploadViaImageKit(params: {
+  idToken: string;
+  sightingId: string;
+  blob: Blob;
+  onProgress?: (percent: number) => void;
+}): Promise<{ url: string; fileId: string; provider: 'imagekit' }> {
+  const { idToken, sightingId, blob, onProgress } = params;
+  onProgress?.(15);
+  const imageBase64 = await blobToBase64(blob);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), STORAGE_INACTIVITY_TIMEOUT_MS);
+  try {
+    const res = await fetch('/api/sightings/upload-photo', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        sightingId,
+        mimeType: blob.type || 'image/jpeg',
+        imageBase64,
+      }),
+      signal: controller.signal,
+    });
+    const body = (await res.json().catch(() => null)) as {
+      url?: unknown;
+      fileId?: unknown;
+      error?: unknown;
+      code?: unknown;
+      httpStatus?: unknown;
+      serverMessage?: unknown;
+    } | null;
+    if (!res.ok) {
+      const errCode = typeof body?.code === 'string' ? body.code : undefined;
+      const errMsg = typeof body?.error === 'string' ? body.error : `ImageKit upload failed (HTTP ${res.status}).`;
+      const upstreamStatus = typeof body?.httpStatus === 'number' ? body.httpStatus : res.status;
+      if (errCode === 'STORAGE_NOT_CONFIGURED') {
+        throw classifyStorageError({ code: 'STORAGE_NOT_CONFIGURED', status: upstreamStatus, message: errMsg });
+      }
+      if (errCode === 'UNAUTHENTICATED' || res.status === 401) {
+        throw Object.assign(new Error(errMsg), { code: 'storage/unauthenticated', status: 401 });
+      }
+      if (errCode === 'UNAUTHORIZED') {
+        throw {
+          code: 'UNAUTHORIZED',
+          retryable: false,
+          setupRequired: true,
+          setupTarget: 'imagekit',
+          httpStatus: upstreamStatus,
+          message: errMsg,
+        } satisfies StorageUploadError;
+      }
+      if (errCode === 'QUOTA_EXCEEDED') {
+        throw Object.assign(new Error(errMsg), { code: 'storage/quota-exceeded', status: 402 });
+      }
+      if (errCode === 'INVALID_IMAGE' || res.status === 400) {
+        throw Object.assign(new Error(errMsg), { code: 'storage/invalid-argument', status: 400 });
+      }
+      throw Object.assign(new Error(errMsg), {
+        code: errCode || 'storage/unknown',
+        status: upstreamStatus,
+        serverResponse: typeof body?.serverMessage === 'string' ? body.serverMessage : undefined,
+      });
+    }
+    const url = typeof body?.url === 'string' ? body.url : '';
+    const fileId = typeof body?.fileId === 'string' ? body.fileId : '';
+    onProgress?.(100);
+    return { url, fileId, provider: 'imagekit' };
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('ImageKit upload timed out. Please retry.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function uploadSightingPhoto(
   user: User,
   sightingId: string,
   dataUrl: string,
   options?: { onProgress?: (percent: number) => void; force?: boolean },
 ): Promise<StorageUploadOutcome> {
-  if (!FIREBASE_STORAGE_BUCKET) {
-    return {
-      uploaded: false,
-      photoUrl: null,
-      error: classifyStorageError({ code: 'storage/bucket-not-found', status: 404 }),
-    };
-  }
   if (!user.emailVerified) {
     return {
       uploaded: false,
       photoUrl: null,
+      photoFileId: null,
+      provider: null,
       error: classifyStorageError({ code: 'storage/unauthenticated', status: 401 }),
     };
   }
@@ -347,25 +519,58 @@ export async function uploadSightingPhoto(
     return {
       uploaded: false,
       photoUrl: null,
+      photoFileId: null,
+      provider: null,
       error: classifyStorageError(err),
     };
   }
 
   const storagePath = buildSightingStoragePath(user.uid, sightingId);
+  const status = await getCloudStorageStatus(Boolean(options?.force));
+  if (status?.provider === 'unconfigured') {
+    const err = classifyStorageError(
+      {
+        code: 'STORAGE_NOT_CONFIGURED',
+        status: status.firebaseHttpStatus ?? 404,
+        message: status.imagekitConfigError || undefined,
+      },
+      { bucket: status.firebaseBucket || FIREBASE_STORAGE_BUCKET, storagePath },
+    );
+    markBucketUnavailable(err);
+    console.warn('[FAUNEXIS Storage] Upload skipped (no cloud storage configured):', {
+      sightingId,
+      code: err.code,
+      detail: err.detail ?? null,
+    });
+    return { uploaded: false, photoUrl: null, photoFileId: null, provider: null, error: err };
+  }
+
+  const useImageKit = status?.provider === 'imagekit';
+  if (!useImageKit && !FIREBASE_STORAGE_BUCKET) {
+    return {
+      uploaded: false,
+      photoUrl: null,
+      photoFileId: null,
+      provider: null,
+      error: classifyStorageError({ code: 'STORAGE_NOT_CONFIGURED', status: 404 }),
+    };
+  }
+
   return runDedupedUploadWithRetry({
     dedupeKey: storagePath,
     expectedOwnerUid: user.uid,
     expectedSightingId: sightingId,
-    bucket: FIREBASE_STORAGE_BUCKET,
+    bucket: useImageKit ? 'imagekit' : FIREBASE_STORAGE_BUCKET,
     storagePath,
     maxRetries: 2,
     baseDelayMs: 800,
     force: Boolean(options?.force),
     performAttempt: async (attempt) => {
+      let idToken: string;
       try {
         // Force-refresh ID token on explicit user retries or subsequent attempts so a stale
         // session or newly verified email claim does not reject an otherwise valid upload.
-        await user.getIdToken(Boolean(options?.force) || attempt > 0);
+        idToken = await user.getIdToken(Boolean(options?.force) || attempt > 0);
       } catch (tokenErr) {
         const rawMsg = tokenErr instanceof Error ? tokenErr.message : String(tokenErr ?? '');
         throw Object.assign(new Error(`Could not refresh Firebase Auth token: ${rawMsg}`), {
@@ -373,6 +578,26 @@ export async function uploadSightingPhoto(
           status: 401,
         });
       }
+
+      if (useImageKit) {
+        const res = await uploadViaImageKit({
+          idToken,
+          sightingId,
+          blob,
+          onProgress: options?.onProgress,
+        });
+        if (!isSafeSightingPhotoUrl(res.url, user.uid, sightingId)) {
+          const preview = String(res.url).slice(0, 120);
+          throw {
+            code: 'UNKNOWN',
+            retryable: false,
+            setupRequired: false,
+            message: `ImageKit returned an invalid download URL: ${preview}`,
+          } satisfies StorageUploadError;
+        }
+        return res;
+      }
+
       const fileRef = storageRef(storage, storagePath);
       const url = await uploadBlobWithTimeout(
         fileRef,
@@ -396,15 +621,17 @@ export async function uploadSightingPhoto(
           message: `Firebase Storage returned an invalid download URL: ${preview}`,
         } satisfies StorageUploadError;
       }
-      return url;
+      return { url, fileId: storagePath, provider: 'firebase' as const };
     },
-    resolveAmbiguousError: (classified) =>
-      probeBucketExists(FIREBASE_STORAGE_BUCKET, storagePath, classified),
+    resolveAmbiguousError: useImageKit
+      ? undefined
+      : (classified) => probeBucketExists(FIREBASE_STORAGE_BUCKET, storagePath, classified),
     onError: (rawErr, classified, attempt) => {
-      console.error('[FAUNEXIS Storage] Upload failed:', {
+      const logPayload = {
         attempt: attempt + 1,
+        provider: useImageKit ? 'imagekit' : 'firebase',
         sightingId,
-        bucket: FIREBASE_STORAGE_BUCKET,
+        bucket: useImageKit ? 'imagekit' : FIREBASE_STORAGE_BUCKET,
         storagePath,
         code: classified.code,
         rawCode: classified.rawCode ?? null,
@@ -413,7 +640,12 @@ export async function uploadSightingPhoto(
         message: classified.message,
         serverResponse: classified.serverResponse ?? null,
         rawError: rawErr instanceof Error ? rawErr.message : String(rawErr ?? ''),
-      });
+      };
+      if (classified.setupRequired || classified.code === 'OFFLINE') {
+        console.warn('[FAUNEXIS Storage] Upload requires configuration or connectivity:', logPayload);
+      } else {
+        console.error('[FAUNEXIS Storage] Upload failed:', logPayload);
+      }
     },
   });
 }
@@ -490,6 +722,7 @@ export async function createSightingReport(params: {
   }
 
   let photoUrl: string | null = null;
+  let photoFileId: string | null = null;
   let photoUploadedToCloud = false;
   let photoUploadError: StorageUploadError | null = null;
   if (imageDataUrl) {
@@ -498,13 +731,14 @@ export async function createSightingReport(params: {
       force: true,
     });
     photoUrl = outcome.uploaded ? outcome.photoUrl : null;
+    photoFileId = outcome.uploaded ? outcome.photoFileId : null;
     photoUploadedToCloud = outcome.uploaded;
     photoUploadError = outcome.error;
   }
 
   const nowMs = Date.now();
   const docPath = `sightings/${id}`;
-  const docPayload = {
+  const docPayload: Record<string, unknown> = {
     reporterId: user.uid,
     reporterName,
     animalName,
@@ -513,6 +747,7 @@ export async function createSightingReport(params: {
     generalLocation,
     description,
     photoUrl,
+    photoFileId,
     hasLocalPhoto,
     conservationStatus,
     isSensitive,
@@ -533,7 +768,7 @@ export async function createSightingReport(params: {
   } catch (error) {
     if (hasLocalPhoto) await deleteLocalPhoto(localPhotoKey(id));
     if (photoUploadedToCloud && photoUrl) {
-      await deleteStorageObjectQuietly(photoUrl);
+      await deleteCloudPhotoQuietly(photoUrl, photoFileId, user);
     }
     handleFirestoreError(error, OperationType.CREATE, docPath);
   }
@@ -561,6 +796,7 @@ export async function createSightingReport(params: {
     generalLocation,
     description,
     photoUrl,
+    photoFileId,
     hasLocalPhoto,
     conservationStatus,
     isSensitive,
@@ -575,6 +811,7 @@ export async function createSightingReport(params: {
     createdAtMs: nowMs,
     updatedAtMs: nowMs,
     localPhotoDataUrl: imageDataUrl || thumbnailDataUrl || null,
+    photoIssue: photoUrl ? null : imageDataUrl ? 'local_only' : null,
   };
 
   return { report, photoUploadedToCloud, photoUploadError };
@@ -651,18 +888,22 @@ export async function attachSightingPhoto(params: {
   const docPath = `sightings/${sighting.id}`;
   const nowMs = Date.now();
   const requeuedForReview = !canEditPending && !isAdmin && canRepairApproved;
-  const hadExistingCloudPhoto = Boolean(sighting.photoUrl);
+  const previousPhotoUrl = sighting.photoUrl;
+  const previousPhotoFileId = sighting.photoFileId ?? null;
+  const nextPhotoFileId = outcome.photoFileId ?? null;
 
   try {
     if (canEditPending) {
       await updateDoc(doc(db, 'sightings', sighting.id), {
         photoUrl: outcome.photoUrl,
+        photoFileId: nextPhotoFileId,
         hasLocalPhoto: savedLocal || sighting.hasLocalPhoto,
         updatedAt: serverTimestamp(),
       });
     } else if (isAdmin) {
       await updateDoc(doc(db, 'sightings', sighting.id), {
         photoUrl: outcome.photoUrl,
+        photoFileId: nextPhotoFileId,
         hasLocalPhoto: savedLocal || sighting.hasLocalPhoto,
         moderationStatus: sighting.moderationStatus,
         moderationNote: sighting.moderationNote,
@@ -673,6 +914,7 @@ export async function attachSightingPhoto(params: {
     } else {
       await updateDoc(doc(db, 'sightings', sighting.id), {
         photoUrl: outcome.photoUrl,
+        photoFileId: nextPhotoFileId,
         hasLocalPhoto: savedLocal || sighting.hasLocalPhoto,
         moderationStatus: 'pending',
         reviewedBy: null,
@@ -681,16 +923,27 @@ export async function attachSightingPhoto(params: {
       });
     }
   } catch (error) {
-    if (!hadExistingCloudPhoto) {
-      await deleteStorageObjectQuietly(outcome.photoUrl);
+    if (outcome.photoUrl !== previousPhotoUrl) {
+      await deleteCloudPhotoQuietly(outcome.photoUrl, nextPhotoFileId, user);
     }
     handleFirestoreError(error, OperationType.UPDATE, docPath);
+  }
+
+  // Clean up replaced cloud photo only after Firestore confirms the new URL
+  if (
+    previousPhotoUrl &&
+    previousPhotoUrl !== outcome.photoUrl &&
+    (previousPhotoFileId !== nextPhotoFileId || isImageKitSightingUrl(previousPhotoUrl))
+  ) {
+    await deleteCloudPhotoQuietly(previousPhotoUrl, previousPhotoFileId, user);
   }
 
   return {
     updated: {
       ...localReport,
       photoUrl: outcome.photoUrl,
+      photoFileId: nextPhotoFileId,
+      photoIssue: null,
       moderationStatus: requeuedForReview ? 'pending' : sighting.moderationStatus,
       reviewedBy: requeuedForReview ? null : isAdmin ? user.uid : sighting.reviewedBy,
       reviewedAtMs: requeuedForReview ? null : isAdmin ? nowMs : sighting.reviewedAtMs,
@@ -745,30 +998,54 @@ export async function retrySightingPhotoUpload(params: {
 export async function recoverLocalSightingPhotos(params: {
   user: User;
   sightings: SightingReport[];
+  allowApproved?: boolean;
+  isAdmin?: boolean;
+  force?: boolean;
 }): Promise<{ recovered: SightingReport[]; lastError: StorageUploadError | null }> {
-  const { user, sightings } = params;
+  const { user, sightings, allowApproved = false, isAdmin = false, force = false } = params;
   if (!user.emailVerified || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
     return { recovered: [], lastError: null };
   }
-  const cachedUnavailable = getCachedBucketUnavailableError();
-  if (cachedUnavailable) {
-    return { recovered: [], lastError: cachedUnavailable };
+  if (!force) {
+    const cachedUnavailable = getCachedBucketUnavailableError();
+    if (cachedUnavailable) {
+      return { recovered: [], lastError: cachedUnavailable };
+    }
   }
 
   const candidates = sightings.filter(
     (s) =>
       !s.photoUrl &&
       Boolean(s.localPhotoDataUrl) &&
-      s.moderationStatus === 'pending' &&
+      (s.moderationStatus === 'pending' || (allowApproved && s.moderationStatus === 'approved')) &&
       s.reporterId === user.uid,
   );
+  if (candidates.length === 0) {
+    return { recovered: [], lastError: null };
+  }
+
+  const status = await getCloudStorageStatus(force);
+  if (status?.provider === 'unconfigured') {
+    const err = classifyStorageError(
+      {
+        code: 'STORAGE_NOT_CONFIGURED',
+        status: status.firebaseHttpStatus ?? 404,
+        message: status.imagekitConfigError || undefined,
+      },
+      { bucket: status.firebaseBucket || FIREBASE_STORAGE_BUCKET },
+    );
+    markBucketUnavailable(err);
+    return { recovered: [], lastError: err };
+  }
+
   const recovered: SightingReport[] = [];
   let lastError: StorageUploadError | null = null;
 
-  for (const item of candidates) {
-    if (getCachedBucketUnavailableError()) break;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const item = candidates[i];
+    if (i > 0 && getCachedBucketUnavailableError()) break;
     const local = await getLocalPhoto(localPhotoKey(item.id));
-    const sourceDataUrl = local?.imageDataUrl || local?.thumbnailDataUrl;
+    const sourceDataUrl = local?.imageDataUrl || local?.thumbnailDataUrl || item.localPhotoDataUrl || null;
     if (!sourceDataUrl) continue;
     try {
       const res = await attachSightingPhoto({
@@ -776,8 +1053,8 @@ export async function recoverLocalSightingPhotos(params: {
         sighting: item,
         imageDataUrl: sourceDataUrl,
         thumbnailDataUrl: local?.thumbnailDataUrl || sourceDataUrl,
-        isAdmin: false,
-        force: false,
+        isAdmin,
+        force: force && i === 0,
       });
       if (res.uploaded && res.updated) {
         recovered.push(res.updated);
@@ -801,8 +1078,8 @@ function sortSightingsNewest(items: SightingReport[]): SightingReport[] {
   });
 }
 
-export async function listApprovedSightings(): Promise<SightingReport[]> {
-  const photosMap = await getAllLocalPhotosMap();
+export async function listApprovedSightings(currentUserUid?: string | null): Promise<SightingReport[]> {
+  const photosMap = currentUserUid ? await getAllLocalPhotosMap() : new Map();
   try {
     const q = query(
       collection(db, 'sightings'),
@@ -811,10 +1088,14 @@ export async function listApprovedSightings(): Promise<SightingReport[]> {
     );
     const snap = await getDocs(q);
     const items = snap.docs.map((d) => {
-      const local = photosMap.get(localPhotoKey(d.id));
+      const data = d.data() as Record<string, unknown>;
+      // Only attach local device cache when viewing your own sighting so other accounts
+      // never see a false-positive preview of an un-uploaded local photograph.
+      const isOwn = Boolean(currentUserUid && String(data.reporterId ?? '') === currentUserUid);
+      const local = isOwn ? photosMap.get(localPhotoKey(d.id)) : undefined;
       return mapDocToSighting(
         d.id,
-        d.data() as Record<string, unknown>,
+        data,
         local?.imageDataUrl || local?.thumbnailDataUrl || null,
       );
     });
@@ -848,16 +1129,18 @@ export async function listMySightings(user: User): Promise<SightingReport[]> {
   }
 }
 
-export async function listAllSightingsForAdmin(): Promise<SightingReport[]> {
-  const photosMap = await getAllLocalPhotosMap();
+export async function listAllSightingsForAdmin(currentUserUid?: string | null): Promise<SightingReport[]> {
+  const photosMap = currentUserUid ? await getAllLocalPhotosMap() : new Map();
   try {
     const q = query(collection(db, 'sightings'), limit(100));
     const snap = await getDocs(q);
     const items = snap.docs.map((d) => {
-      const local = photosMap.get(localPhotoKey(d.id));
+      const data = d.data() as Record<string, unknown>;
+      const isOwn = Boolean(currentUserUid && String(data.reporterId ?? '') === currentUserUid);
+      const local = isOwn ? photosMap.get(localPhotoKey(d.id)) : undefined;
       return mapDocToSighting(
         d.id,
-        d.data() as Record<string, unknown>,
+        data,
         local?.imageDataUrl || local?.thumbnailDataUrl || null,
       );
     });
@@ -932,6 +1215,7 @@ export async function updatePendingSighting(
         };
 
   let nextPhotoUrl = existing.photoUrl;
+  let nextPhotoFileId = existing.photoFileId ?? null;
   let nextHasLocalPhoto = existing.hasLocalPhoto;
   let nextLocalDataUrl = existing.localPhotoDataUrl ?? null;
   let photoUploadError: StorageUploadError | null = null;
@@ -953,6 +1237,7 @@ export async function updatePendingSighting(
     );
     if (outcome.uploaded && outcome.photoUrl) {
       nextPhotoUrl = outcome.photoUrl;
+      nextPhotoFileId = outcome.photoFileId ?? null;
       uploadedNewPhoto = true;
     } else {
       photoUploadError = outcome.error;
@@ -975,6 +1260,7 @@ export async function updatePendingSighting(
   };
   if (nextPhotoUrl !== existing.photoUrl) {
     patch.photoUrl = nextPhotoUrl;
+    patch.photoFileId = nextPhotoFileId;
   }
   if (nextHasLocalPhoto !== existing.hasLocalPhoto) {
     patch.hasLocalPhoto = nextHasLocalPhoto;
@@ -983,10 +1269,14 @@ export async function updatePendingSighting(
   try {
     await updateDoc(doc(db, 'sightings', existing.id), patch);
   } catch (error) {
-    if (uploadedNewPhoto && !existing.photoUrl && nextPhotoUrl) {
-      await deleteStorageObjectQuietly(nextPhotoUrl);
+    if (uploadedNewPhoto && nextPhotoUrl && nextPhotoUrl !== existing.photoUrl) {
+      await deleteCloudPhotoQuietly(nextPhotoUrl, nextPhotoFileId, photoOptions?.user);
     }
     handleFirestoreError(error, OperationType.UPDATE, docPath);
+  }
+
+  if (uploadedNewPhoto && existing.photoUrl && existing.photoUrl !== nextPhotoUrl) {
+    await deleteCloudPhotoQuietly(existing.photoUrl, existing.photoFileId ?? null, photoOptions?.user);
   }
 
   return {
@@ -998,6 +1288,8 @@ export async function updatePendingSighting(
       generalLocation,
       description,
       photoUrl: nextPhotoUrl,
+      photoFileId: nextPhotoFileId,
+      photoIssue: nextPhotoUrl ? null : nextLocalDataUrl ? 'local_only' : existing.photoIssue ?? null,
       hasLocalPhoto: nextHasLocalPhoto,
       localPhotoDataUrl: nextLocalDataUrl,
       isSensitive,
@@ -1071,7 +1363,7 @@ export async function moderateSighting(params: {
   };
 }
 
-export async function deleteSightingReport(sighting: SightingReport): Promise<void> {
+export async function deleteSightingReport(sighting: SightingReport, user?: User | null): Promise<void> {
   const docPath = `sightings/${sighting.id}`;
   try {
     await deleteDoc(doc(db, 'sightings', sighting.id));
@@ -1085,14 +1377,18 @@ export async function deleteSightingReport(sighting: SightingReport): Promise<vo
     // May not exist
   }
   if (sighting.photoUrl) {
-    const paths = new Set<string>();
-    const extracted = extractStoragePathFromDownloadUrl(sighting.photoUrl);
-    if (extracted) {
-      paths.add(extracted);
-    } else if (sighting.reporterId) {
-      paths.add(buildSightingStoragePath(sighting.reporterId, sighting.id));
+    if (isImageKitSightingUrl(sighting.photoUrl)) {
+      await deleteCloudPhotoQuietly(sighting.photoUrl, sighting.photoFileId ?? null, user);
+    } else {
+      const paths = new Set<string>();
+      const extracted = extractStoragePathFromDownloadUrl(sighting.photoUrl);
+      if (extracted) {
+        paths.add(extracted);
+      } else if (sighting.reporterId) {
+        paths.add(buildSightingStoragePath(sighting.reporterId, sighting.id));
+      }
+      paths.add(`sightings/${sighting.id}.jpg`);
+      await Promise.all([...paths].map((p) => deleteStorageObjectQuietly(p)));
     }
-    paths.add(`sightings/${sighting.id}.jpg`);
-    await Promise.all([...paths].map((p) => deleteStorageObjectQuietly(p)));
   }
 }

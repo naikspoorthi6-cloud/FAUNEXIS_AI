@@ -55,8 +55,25 @@ function openDb(): Promise<IDBDatabase> {
         db.createObjectStore(STORE_ANALYSIS_CACHE, { keyPath: 'hash' });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error('Failed to open local database.'));
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        db.close();
+        dbPromise = null;
+      };
+      db.onclose = () => {
+        dbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error || new Error('Failed to open local database.'));
+    };
+    req.onblocked = () => {
+      dbPromise = null;
+      reject(new Error('Local database upgrade is blocked by another open tab.'));
+    };
   });
   return dbPromise;
 }
@@ -69,11 +86,42 @@ function runTx<T>(
   return openDb().then(
     (db) =>
       new Promise<T>((resolve, reject) => {
-        const tx = db.transaction(storeName, mode);
+        let tx: IDBTransaction;
+        try {
+          tx = db.transaction(storeName, mode);
+        } catch (err) {
+          dbPromise = null;
+          reject(err);
+          return;
+        }
         const store = tx.objectStore(storeName);
         const req = executor(store);
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error || new Error('IndexedDB request failed.'));
+        let result: T;
+        let hasResult = false;
+        let settled = false;
+        const fail = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          reject(err || new Error('IndexedDB transaction failed.'));
+        };
+        req.onsuccess = () => {
+          result = req.result;
+          hasResult = true;
+          if (mode === 'readonly' && !settled) {
+            settled = true;
+            resolve(result);
+          }
+        };
+        req.onerror = () => fail(req.error);
+        tx.onerror = () => fail(tx.error);
+        tx.onabort = () => fail(tx.error || new Error('IndexedDB transaction aborted.'));
+        if (mode !== 'readonly') {
+          tx.oncomplete = () => {
+            if (settled) return;
+            settled = true;
+            resolve(hasResult ? result : (undefined as T));
+          };
+        }
       }),
   );
 }

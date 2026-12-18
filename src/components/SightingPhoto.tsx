@@ -48,18 +48,20 @@ export const SightingPhoto: React.FC<SightingPhotoProps> = ({
   }, [photoUrl, localPhotoDataUrl]);
 
   const candidatesKey = `${photoUrl ?? ''}|${localPhotoDataUrl ?? ''}`;
+  const [prevKey, setPrevKey] = useState(candidatesKey);
   const [candidateIndex, setCandidateIndex] = useState(0);
   const [retryNonce, setRetryNonce] = useState(0);
   const [loaded, setLoaded] = useState(false);
   const [exhausted, setExhausted] = useState(false);
   const imgRef = useRef<HTMLImageElement | null>(null);
 
-  useEffect(() => {
+  if (prevKey !== candidatesKey) {
+    setPrevKey(candidatesKey);
     setCandidateIndex(0);
     setRetryNonce(0);
     setLoaded(false);
     setExhausted(false);
-  }, [candidatesKey]);
+  }
 
   const rawSrc = candidates[candidateIndex] ?? null;
   const activeSrc = rawSrc ? appendRetryParam(rawSrc, retryNonce) : null;
@@ -147,7 +149,7 @@ export const SightingPhoto: React.FC<SightingPhotoProps> = ({
       )}
       <img
         ref={imgRef}
-        key={`${candidateIndex}_${retryNonce}`}
+        key={`${candidatesKey}_${candidateIndex}_${retryNonce}`}
         src={activeSrc}
         alt={alt}
         loading="lazy"

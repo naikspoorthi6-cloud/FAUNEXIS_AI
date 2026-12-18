@@ -185,7 +185,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   <p className="mt-2 text-xs leading-relaxed text-ink-700">
                     Analyzed identification records and preferences sync to your private Firestore database (project{' '}
                     <span className="font-mono text-[11px]">{FIREBASE_PROJECT_ID}</span>, database{' '}
-                    <span className="font-mono text-[11px]">{FIRESTORE_DATABASE_ID}</span>). Photographs stay stored locally on this device.
+                    <span className="font-mono text-[11px]">{FIRESTORE_DATABASE_ID}</span>). Private scan photographs stay stored locally on this device, while submitted community sighting photographs are uploaded to permanent cloud storage when configured.
                   </p>
                 ) : (
                   <p className="mt-2 text-xs leading-relaxed text-[#92400E]">

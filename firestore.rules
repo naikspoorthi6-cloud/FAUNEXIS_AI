@@ -93,14 +93,30 @@ service cloud.firestore {
       return url == null || (
         url is string
         && url.size() <= 1000
-        && url.matches('^https://firebasestorage\\.googleapis\\.com/v0/b/confident-monolith-9f6vf\\.(firebasestorage\\.app|appspot\\.com)/o/sightings%2F[a-zA-Z0-9_%.\\-/?=&]+$')
+        && (
+          url.matches('^https://firebasestorage\\.googleapis\\.com/v0/b/confident-monolith-9f6vf\\.(firebasestorage\\.app|appspot\\.com)/o/sightings%2F[a-zA-Z0-9_%.\\-/?=&]+$')
+          || url.matches('^https://ik\\.imagekit\\.io/[a-zA-Z0-9_\\-]+/faunexis/sightings/[a-zA-Z0-9_%.\\-/?=&]+$')
+        )
       );
     }
 
     function isBoundSightingPhotoUrl(url, ownerUid, sightingId) {
       return url is string
         && url.size() <= 1000
-        && url.matches('^https://firebasestorage\\.googleapis\\.com/v0/b/confident-monolith-9f6vf\\.(firebasestorage\\.app|appspot\\.com)/o/sightings%2F' + ownerUid + '%2F' + sightingId + '\\.(jpg|jpeg|png|webp)\\?[a-zA-Z0-9_%.\\-&=]+$');
+        && (
+          url.matches('^https://firebasestorage\\.googleapis\\.com/v0/b/confident-monolith-9f6vf\\.(firebasestorage\\.app|appspot\\.com)/o/sightings%2F' + ownerUid + '%2F' + sightingId + '\\.(jpg|jpeg|png|webp)\\?[a-zA-Z0-9_%.\\-&=]+$')
+          || url.matches('^https://ik\\.imagekit\\.io/[a-zA-Z0-9_\\-]+/faunexis/sightings/' + ownerUid + '/' + sightingId + '(_[a-zA-Z0-9_\\-]+)?\\.(jpg|jpeg|png|webp)(\\?[a-zA-Z0-9_%.\\-&=]+)?$')
+        );
+    }
+
+    function isValidSightingPhotoFileId(val) {
+      return val == null || (
+        val is string
+        && val.size() >= 1
+        && val.size() <= 200
+        && val.matches('^[a-zA-Z0-9_\\-./]+$')
+        && !val.matches('.*\\.\\..*')
+      );
     }
 
     function isValidAnimal(a) {
@@ -218,7 +234,31 @@ service cloud.firestore {
     function isValidSighting(data) {
       let keys = data.keys().toSet();
       return data is map
-        && keys.size() == 21
+        && keys.size() >= 21
+        && keys.size() <= 22
+        && keys.hasAll([
+          'reporterId',
+          'reporterName',
+          'animalName',
+          'scientificName',
+          'sightingDate',
+          'generalLocation',
+          'description',
+          'photoUrl',
+          'hasLocalPhoto',
+          'conservationStatus',
+          'isSensitive',
+          'locationObfuscated',
+          'publicLat',
+          'publicLng',
+          'uncertaintyRadiusKm',
+          'moderationStatus',
+          'moderationNote',
+          'reviewedBy',
+          'reviewedAt',
+          'createdAt',
+          'updatedAt'
+        ])
         && keys.hasOnly([
           'reporterId',
           'reporterName',
@@ -228,6 +268,7 @@ service cloud.firestore {
           'generalLocation',
           'description',
           'photoUrl',
+          'photoFileId',
           'hasLocalPhoto',
           'conservationStatus',
           'isSensitive',
@@ -253,6 +294,7 @@ service cloud.firestore {
         && data.description is string
         && data.description.size() <= 800
         && isValidSightingPhotoUrl(data.photoUrl)
+        && (!('photoFileId' in data) || isValidSightingPhotoFileId(data.photoFileId))
         && data.hasLocalPhoto is bool
         && isValidConservationStatus(data.conservationStatus)
         && data.isSensitive is bool
@@ -302,6 +344,7 @@ service cloud.firestore {
         && isValidSighting(incoming())
         && incoming().reporterId == request.auth.uid
         && (incoming().photoUrl == null || isBoundSightingPhotoUrl(incoming().photoUrl, request.auth.uid, sightingId))
+        && (!('photoFileId' in incoming()) || incoming().photoFileId == null || incoming().photoUrl != null)
         && incoming().moderationStatus == 'pending'
         && incoming().moderationNote == ''
         && incoming().reviewedBy == null
@@ -335,6 +378,7 @@ service cloud.firestore {
               'generalLocation',
               'description',
               'photoUrl',
+              'photoFileId',
               'hasLocalPhoto',
               'conservationStatus',
               'isSensitive',
@@ -359,6 +403,7 @@ service cloud.firestore {
             && incoming().reviewedAt == null
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'photoUrl',
+              'photoFileId',
               'hasLocalPhoto',
               'moderationStatus',
               'reviewedBy',
@@ -384,6 +429,7 @@ service cloud.firestore {
               'reviewedBy',
               'reviewedAt',
               'photoUrl',
+              'photoFileId',
               'hasLocalPhoto',
               'conservationStatus',
               'isSensitive',

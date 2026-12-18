@@ -210,6 +210,8 @@ export interface SightingReport {
   generalLocation: string;
   description: string;
   photoUrl: string | null;
+  /** Permanent cloud storage file ID (ImageKit fileId or Firebase Storage object path). */
+  photoFileId?: string | null;
   hasLocalPhoto: boolean;
   conservationStatus: ConservationStatusCode;
   isSensitive: boolean;
@@ -225,6 +227,8 @@ export interface SightingReport {
   updatedAtMs: number;
   /** Local data URL populated from IndexedDB on the uploader's device when available. */
   localPhotoDataUrl?: string | null;
+  /** Client-side audit classification for sightings without a valid permanent cloud URL. */
+  photoIssue?: 'local_only' | 'missing' | 'invalid_url' | null;
 }
 
 export interface SightingDraft {

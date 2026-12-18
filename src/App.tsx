@@ -191,7 +191,10 @@ function FaunexisApp() {
           setLoadingSightings(true);
           const [adminFlag, sightings] = await Promise.all([
             checkIsAdmin(currentUser),
-            listMySightings(currentUser).catch(() => [] as SightingReport[]),
+            listMySightings(currentUser).catch((err) => {
+              console.warn('Could not load submitted sightings:', err);
+              return [] as SightingReport[];
+            }),
           ]);
           if (!active) return;
           setIsAdmin(adminFlag);

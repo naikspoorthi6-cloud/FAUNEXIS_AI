@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   AlertCircle,
@@ -45,6 +45,7 @@ import {
   attachSightingPhoto,
   createSightingReport,
   deleteSightingReport,
+  IMAGEKIT_KEYS_CONSOLE_URL,
   listAllSightingsForAdmin,
   listApprovedSightings,
   moderateSighting,
@@ -88,7 +89,10 @@ function toInlinePhotoError(err: StorageUploadError | null | undefined, fallback
   let actionUrl: string | undefined;
   let actionLabel: string | undefined;
   if (err.setupRequired) {
-    if (err.setupTarget === 'rules') {
+    if (err.setupTarget === 'imagekit') {
+      actionUrl = IMAGEKIT_KEYS_CONSOLE_URL;
+      actionLabel = 'Open ImageKit API keys';
+    } else if (err.setupTarget === 'rules') {
       actionUrl = FIREBASE_STORAGE_RULES_CONSOLE_URL;
       actionLabel = 'Open Storage Rules';
     } else {
@@ -103,6 +107,46 @@ function toInlinePhotoError(err: StorageUploadError | null | undefined, fallback
     actionLabel,
   };
 }
+
+const StorageActionLinks: React.FC<{
+  actionUrl: string;
+  actionLabel: string;
+  className?: string;
+}> = ({ actionUrl, actionLabel, className = 'flex flex-wrap items-center gap-3' }) => {
+  const linkClass = 'inline-flex items-center gap-1 font-semibold underline underline-offset-2 hover:opacity-80';
+  return (
+    <div className={className}>
+      <a href={actionUrl} target="_blank" rel="noopener noreferrer" className={linkClass}>
+        {actionLabel}
+        <ExternalLink className="h-3 w-3" aria-hidden="true" />
+      </a>
+      {actionUrl === IMAGEKIT_KEYS_CONSOLE_URL && (
+        <a href={FIREBASE_STORAGE_CONSOLE_URL} target="_blank" rel="noopener noreferrer" className={linkClass}>
+          Open Firebase Storage
+          <ExternalLink className="h-3 w-3" aria-hidden="true" />
+        </a>
+      )}
+      {actionUrl === FIREBASE_STORAGE_CONSOLE_URL && (
+        <>
+          <a href={FIREBASE_STORAGE_RULES_CONSOLE_URL} target="_blank" rel="noopener noreferrer" className={linkClass}>
+            Open Storage Rules
+            <ExternalLink className="h-3 w-3" aria-hidden="true" />
+          </a>
+          <a href={IMAGEKIT_KEYS_CONSOLE_URL} target="_blank" rel="noopener noreferrer" className={linkClass}>
+            Open ImageKit API keys
+            <ExternalLink className="h-3 w-3" aria-hidden="true" />
+          </a>
+        </>
+      )}
+      {actionUrl === FIREBASE_STORAGE_RULES_CONSOLE_URL && (
+        <a href={IMAGEKIT_KEYS_CONSOLE_URL} target="_blank" rel="noopener noreferrer" className={linkClass}>
+          Open ImageKit API keys
+          <ExternalLink className="h-3 w-3" aria-hidden="true" />
+        </a>
+      )}
+    </div>
+  );
+};
 
 export const SightingsScreen: React.FC<SightingsScreenProps> = ({
   user,
@@ -136,6 +180,8 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
   const repairFileInputRef = useRef<HTMLInputElement | null>(null);
   const repairTargetRef = useRef<SightingReport | null>(null);
   const recoveryAttemptedKeyRef = useRef<string | null>(null);
+  const approvedReqIdRef = useRef(0);
+  const adminReqIdRef = useRef(0);
   const [animalName, setAnimalName] = useState('');
   const [scientificName, setScientificName] = useState('');
   const [sightingDate, setSightingDate] = useState(getTodayIsoDate());
@@ -161,6 +207,7 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
   const [photoBusyId, setPhotoBusyId] = useState<string | null>(null);
   const [photoBusyStage, setPhotoBusyStage] = useState<'uploading' | 'saving' | null>(null);
   const [photoErrors, setPhotoErrors] = useState<Record<string, InlinePhotoError>>({});
+  const [recoveringAll, setRecoveringAll] = useState(false);
 
   // Edit pending sighting state
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -205,94 +252,163 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
   }, [draft, onClearDraft]);
 
   const loadApproved = async () => {
+    const reqId = ++approvedReqIdRef.current;
+    const targetUid = user?.uid ?? null;
     setLoadingApproved(true);
     try {
-      const list = await listApprovedSightings();
+      const list = await listApprovedSightings(targetUid);
+      if (reqId !== approvedReqIdRef.current) return;
       setApproved(list);
     } catch (err) {
+      if (reqId !== approvedReqIdRef.current) return;
       setBanner({ tone: 'error', text: formatFirestoreUserError(err) });
     } finally {
-      setLoadingApproved(false);
+      if (reqId === approvedReqIdRef.current) {
+        setLoadingApproved(false);
+      }
     }
   };
 
   const loadAdminQueue = async () => {
     if (!isAdmin) return;
+    const reqId = ++adminReqIdRef.current;
+    const targetUid = user?.uid ?? null;
     setLoadingAdmin(true);
     try {
-      const list = await listAllSightingsForAdmin();
+      const list = await listAllSightingsForAdmin(targetUid);
+      if (reqId !== adminReqIdRef.current) return;
       setAdminList(list);
     } catch (err) {
+      if (reqId !== adminReqIdRef.current) return;
       setBanner({ tone: 'error', text: formatFirestoreUserError(err) });
     } finally {
-      setLoadingAdmin(false);
+      if (reqId === adminReqIdRef.current) {
+        setLoadingAdmin(false);
+      }
     }
   };
 
   useEffect(() => {
-    void loadApproved();
-  }, []);
+    if (tab === 'map') {
+      void loadApproved();
+    }
+  }, [user?.uid, tab]);
 
   useEffect(() => {
-    if (isAdmin && tab === 'moderation') {
+    if (!isAdmin) {
+      adminReqIdRef.current += 1;
+      setAdminList([]);
+      return;
+    }
+    if (tab === 'moderation') {
       void loadAdminQueue();
     }
-  }, [isAdmin, tab]);
+  }, [isAdmin, tab, user?.uid]);
 
-  // Silently retry uploading pending sighting photographs still stored locally once per session
-  const pendingLocalPhotoIds = mySightings
-    .filter((s) => !s.photoUrl && Boolean(s.localPhotoDataUrl) && s.moderationStatus === 'pending')
+  useEffect(() => {
+    recoveryAttemptedKeyRef.current = null;
+    setPhotoErrors({});
+  }, [user?.uid]);
+
+  // Keep the Community Map synced with the signed-in reporter's freshly uploaded or cached photo
+  const displayApproved = useMemo(() => {
+    const uid = user?.uid;
+    if (!uid || mySightings.length === 0) return approved;
+    const mineById = new Map(
+      mySightings.filter((s) => s.reporterId === uid).map((s) => [s.id, s]),
+    );
+    if (mineById.size === 0) return approved;
+    return approved.map((item) => {
+      if (item.reporterId !== uid) return item;
+      const mine = mineById.get(item.id);
+      if (!mine) return item;
+      const mergedPhotoUrl = item.photoUrl || mine.photoUrl || null;
+      const mergedFileId = item.photoFileId || mine.photoFileId || null;
+      const mergedLocal = item.localPhotoDataUrl || mine.localPhotoDataUrl || null;
+      if (
+        mergedPhotoUrl === item.photoUrl &&
+        mergedFileId === item.photoFileId &&
+        mergedLocal === item.localPhotoDataUrl
+      ) {
+        return item;
+      }
+      return {
+        ...item,
+        photoUrl: mergedPhotoUrl,
+        photoFileId: mergedFileId,
+        localPhotoDataUrl: mergedLocal,
+        photoIssue: mergedPhotoUrl ? null : item.photoIssue,
+      };
+    });
+  }, [approved, mySightings, user?.uid]);
+
+  // Silently retry uploading sighting photographs still stored locally once per session.
+  // For admins, include approved sightings too because admin updates keep them approved.
+  const recoverableLocalPhotoIds = mySightings
+    .filter(
+      (s) =>
+        !s.photoUrl &&
+        Boolean(s.localPhotoDataUrl) &&
+        (s.moderationStatus === 'pending' || (isAdmin && s.moderationStatus === 'approved')),
+    )
     .map((s) => s.id)
     .sort()
     .join(',');
 
   useEffect(() => {
-    if (!isVerified || !user || !pendingLocalPhotoIds) return;
+    if (!isVerified || !user || !recoverableLocalPhotoIds) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-    const key = `${user.uid}:${pendingLocalPhotoIds}`;
+    const key = `${user.uid}:${isAdmin ? 'admin' : 'user'}:${recoverableLocalPhotoIds}`;
     if (recoveryAttemptedKeyRef.current === key) return;
     recoveryAttemptedKeyRef.current = key;
 
     let cancelled = false;
-    const candidateIds = pendingLocalPhotoIds.split(',').filter(Boolean);
-    void recoverLocalSightingPhotos({ user, sightings: mySightings }).then(
-      ({ recovered, lastError }) => {
-        if (cancelled) return;
-        const recoveredIds = new Set(recovered.map((r) => r.id));
-        if (recovered.length > 0) {
-          const byId = new Map(recovered.map((r) => [r.id, r]));
-          onMySightingsChange((prev) => prev.map((s) => byId.get(s.id) ?? s));
-          setAdminList((prev) => prev.map((s) => byId.get(s.id) ?? s));
+    const candidateIds = recoverableLocalPhotoIds.split(',').filter(Boolean);
+    void recoverLocalSightingPhotos({
+      user,
+      sightings: mySightings,
+      allowApproved: isAdmin,
+      isAdmin,
+    }).then(({ recovered, lastError }) => {
+      if (cancelled) return;
+      const recoveredIds = new Set(recovered.map((r) => r.id));
+      if (recovered.length > 0) {
+        const byId = new Map(recovered.map((r) => [r.id, r]));
+        onMySightingsChange((prev) => prev.map((s) => byId.get(s.id) ?? s));
+        setAdminList((prev) => prev.map((s) => byId.get(s.id) ?? s));
+        setApproved((prev) => prev.map((s) => byId.get(s.id) ?? s));
+        if (recovered.some((r) => r.moderationStatus === 'approved')) {
+          void loadApproved();
+        }
+        setPhotoErrors((prev) => {
+          const next = { ...prev };
+          for (const id of recoveredIds) delete next[id];
+          return next;
+        });
+        setBanner({
+          tone: 'success',
+          text: `Recovered and uploaded ${recovered.length} saved sighting ${recovered.length === 1 ? 'photograph' : 'photographs'} to cloud storage.`,
+        });
+      }
+      if (lastError) {
+        const inline = toInlinePhotoError(
+          lastError,
+          'Could not upload the photograph to cloud storage.',
+        );
+        const remainingIds = candidateIds.filter((id) => !recoveredIds.has(id));
+        if (remainingIds.length > 0) {
           setPhotoErrors((prev) => {
             const next = { ...prev };
-            for (const id of recoveredIds) delete next[id];
+            for (const id of remainingIds) next[id] = inline;
             return next;
           });
-          setBanner({
-            tone: 'success',
-            text: `Recovered and uploaded ${recovered.length} saved sighting ${recovered.length === 1 ? 'photograph' : 'photographs'} to Firebase Storage.`,
-          });
         }
-        if (lastError) {
-          const inline = toInlinePhotoError(
-            lastError,
-            'Could not upload the photograph to Firebase Storage.',
-          );
-          const remainingIds = candidateIds.filter((id) => !recoveredIds.has(id));
-          if (remainingIds.length > 0) {
-            setPhotoErrors((prev) => {
-              const next = { ...prev };
-              for (const id of remainingIds) next[id] = inline;
-              return next;
-            });
-          }
-        }
-      },
-    );
+      }
+    });
     return () => {
       cancelled = true;
     };
-  }, [isVerified, user, pendingLocalPhotoIds]);
+  }, [isVerified, isAdmin, user, recoverableLocalPhotoIds]);
 
   const handlePhotoChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -407,6 +523,13 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
   const applyUpdatedSighting = (updated: SightingReport, prevStatus?: SightingModerationStatus) => {
     onMySightingsChange((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
     setAdminList((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    setApproved((prev) => {
+      if (updated.moderationStatus === 'approved') {
+        const exists = prev.some((s) => s.id === updated.id);
+        return exists ? prev.map((s) => (s.id === updated.id ? updated : s)) : prev;
+      }
+      return prevStatus === 'approved' ? prev.filter((s) => s.id !== updated.id) : prev;
+    });
     if (updated.moderationStatus === 'approved' || prevStatus === 'approved') {
       void loadApproved();
     }
@@ -453,12 +576,15 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
       if (hadPhoto && !photoUploadedToCloud) {
         const inline = toInlinePhotoError(
           photoUploadError,
-          'Your photograph could not be uploaded to Firebase Storage.',
+          'Your photograph could not be uploaded to cloud storage.',
         );
         setPhotoErrors((prev) => ({ ...prev, [report.id]: inline }));
+        const cacheNote = report.hasLocalPhoto
+          ? 'and your photograph was kept safely on this device.'
+          : 'but your browser also blocked local caching (e.g., private browsing or restricted iframe), so this preview will disappear when you sign out or refresh until cloud storage is enabled.';
         setBanner({
           tone: 'error',
-          text: `Sighting saved and marked Pending review, and your photograph was kept safely on this device.${privacyNote} ${inline.message}`,
+          text: `Sighting saved and marked Pending review, ${cacheNote}${privacyNote} ${inline.message}`,
           detail: inline.detail,
           actionUrl: inline.actionUrl,
           actionLabel: inline.actionLabel,
@@ -510,13 +636,15 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
         setBanner({
           tone: 'success',
           text: res.requeuedForReview
-            ? 'Photograph uploaded to Firebase Storage. Your sighting was returned to Pending review so a moderator can verify the photo.'
-            : 'Photograph uploaded to Firebase Storage and linked to this sighting.',
+            ? 'Photograph uploaded to cloud storage. Your sighting was returned to Pending review so a moderator can verify the photo.'
+            : 'Photograph uploaded to cloud storage and linked to this sighting.',
         });
       } else {
         const inline = toInlinePhotoError(
           res.error,
-          'Could not upload the photograph. It remains saved on this device.',
+          item.hasLocalPhoto
+            ? 'Could not upload the photograph. It remains saved on this device.'
+            : 'Could not upload the photograph. Your browser blocked local caching, so keep this page open until it uploads.',
         );
         setPhotoErrors((prev) => ({ ...prev, [item.id]: inline }));
         setBanner({
@@ -534,6 +662,84 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
     } finally {
       setPhotoBusyId(null);
       setPhotoBusyStage(null);
+    }
+  };
+
+  const handleRecoverAllLocalPhotos = async () => {
+    if (recoveringAll || photoBusyId) return;
+    if (!user || !user.emailVerified) {
+      setBanner({ tone: 'error', text: 'Sign in with a verified Google account before recovering photos.' });
+      return;
+    }
+    const candidates = mySightings.filter(
+      (s) =>
+        !s.photoUrl &&
+        Boolean(s.localPhotoDataUrl) &&
+        (s.moderationStatus === 'pending' || s.moderationStatus === 'approved'),
+    );
+    if (candidates.length === 0) return;
+
+    setRecoveringAll(true);
+    setBanner(null);
+    try {
+      const { recovered, lastError } = await recoverLocalSightingPhotos({
+        user,
+        sightings: mySightings,
+        allowApproved: true,
+        isAdmin,
+        force: true,
+      });
+      const recoveredIds = new Set(recovered.map((r) => r.id));
+      if (recovered.length > 0) {
+        const byId = new Map(recovered.map((r) => [r.id, r]));
+        onMySightingsChange((prev) => prev.map((s) => byId.get(s.id) ?? s));
+        setAdminList((prev) => prev.map((s) => byId.get(s.id) ?? s));
+        setPhotoErrors((prev) => {
+          const next = { ...prev };
+          for (const id of recoveredIds) delete next[id];
+          return next;
+        });
+        await loadApproved();
+      }
+      const remainingIds = candidates.map((c) => c.id).filter((id) => !recoveredIds.has(id));
+      if (lastError) {
+        const inline = toInlinePhotoError(
+          lastError,
+          'Could not upload remaining saved photographs to cloud storage.',
+        );
+        if (remainingIds.length > 0) {
+          setPhotoErrors((prev) => {
+            const next = { ...prev };
+            for (const id of remainingIds) next[id] = inline;
+            return next;
+          });
+        }
+        const prefix =
+          recovered.length > 0
+            ? `Uploaded ${recovered.length} of ${candidates.length} saved photographs. `
+            : '';
+        setBanner({
+          tone: 'error',
+          text: `${prefix}${inline.message}`,
+          detail: inline.detail,
+          actionUrl: inline.actionUrl,
+          actionLabel: inline.actionLabel,
+        });
+      } else if (recovered.length > 0) {
+        setBanner({
+          tone: 'success',
+          text: `Recovered and uploaded ${recovered.length} saved ${recovered.length === 1 ? 'photograph' : 'photographs'} to permanent cloud storage.`,
+        });
+      } else {
+        setBanner({
+          tone: 'info',
+          text: 'No saved photographs could be uploaded right now. Please retry or use Re-upload photo.',
+        });
+      }
+    } catch (err) {
+      setBanner({ tone: 'error', text: formatFirestoreUserError(err) });
+    } finally {
+      setRecoveringAll(false);
     }
   };
 
@@ -581,18 +787,21 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
         setBanner({
           tone: 'success',
           text: res.requeuedForReview
-            ? 'Photograph uploaded to Firebase Storage. Your sighting was returned to Pending review so a moderator can verify the photo.'
-            : 'Photograph uploaded to Firebase Storage and saved to this sighting.',
+            ? 'Photograph uploaded to cloud storage. Your sighting was returned to Pending review so a moderator can verify the photo.'
+            : 'Photograph uploaded to cloud storage and saved to this sighting.',
         });
       } else {
         const inline = toInlinePhotoError(
           res.error,
-          'Could not upload to Firebase Storage yet.',
+          'Could not upload to cloud storage yet.',
         );
         setPhotoErrors((prev) => ({ ...prev, [target.id]: inline }));
+        const savedLocally = res.updated ? res.updated.hasLocalPhoto : true;
         setBanner({
           tone: 'error',
-          text: `Photograph kept on this device. ${inline.message}`,
+          text: savedLocally
+            ? `Photograph kept on this device. ${inline.message}`
+            : `Photograph is in memory only because your browser blocked local caching; it will clear on sign-out or refresh until uploaded. ${inline.message}`,
           detail: inline.detail,
           actionUrl: inline.actionUrl,
           actionLabel: inline.actionLabel,
@@ -669,12 +878,14 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
       if (photoUploadError) {
         const inline = toInlinePhotoError(
           photoUploadError,
-          'Could not upload to Firebase Storage yet.',
+          'Could not upload to cloud storage yet.',
         );
         setPhotoErrors((prev) => ({ ...prev, [updated.id]: inline }));
         setBanner({
           tone: 'error',
-          text: `Pending sighting details saved, and the new photograph was kept on this device. ${inline.message}`,
+          text: updated.hasLocalPhoto
+            ? `Pending sighting details saved, and the new photograph was kept on this device. ${inline.message}`
+            : `Pending sighting details saved, but the new photograph is in memory only because your browser blocked local caching. ${inline.message}`,
           detail: inline.detail,
           actionUrl: inline.actionUrl,
           actionLabel: inline.actionLabel,
@@ -725,7 +936,7 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
     setDeleting(true);
     setBanner(null);
     try {
-      await deleteSightingReport(deleteTarget);
+      await deleteSightingReport(deleteTarget, user);
       onMySightingsChange((prev) => prev.filter((s) => s.id !== deleteTarget.id));
       setAdminList((prev) => prev.filter((s) => s.id !== deleteTarget.id));
       setApproved((prev) => prev.filter((s) => s.id !== deleteTarget.id));
@@ -845,15 +1056,10 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
                 <p className="font-mono text-[11px] opacity-85 break-all">{banner.detail}</p>
               )}
               {banner.actionUrl && banner.actionLabel && (
-                <a
-                  href={banner.actionUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 font-semibold underline underline-offset-2 hover:opacity-80"
-                >
-                  {banner.actionLabel}
-                  <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                </a>
+                <StorageActionLinks
+                  actionUrl={banner.actionUrl}
+                  actionLabel={banner.actionLabel}
+                />
               )}
             </div>
           </div>
@@ -871,9 +1077,19 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
       {/* TAB 1: COMMUNITY MAP */}
       {tab === 'map' && (
         <SightingsMap
-          sightings={approved}
+          sightings={displayApproved}
           loading={loadingApproved}
           onReportClick={() => setTab('report')}
+          currentUserUid={user?.uid ?? null}
+          isVerifiedUser={isVerified}
+          isAdmin={isAdmin}
+          photoBusyId={photoBusyId}
+          photoBusyStage={photoBusyStage}
+          recoveringAll={recoveringAll}
+          photoErrors={photoErrors}
+          onRetryPhoto={(item) => void handleRetryPhoto(item)}
+          onReuploadPhoto={triggerRepairPhotoPicker}
+          onSignIn={onSignIn}
         />
       )}
 
@@ -1231,6 +1447,60 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
             </div>
           ) : (
             <div className="space-y-4">
+              {(() => {
+                const localOnlyCount = mySightings.filter(
+                  (s) =>
+                    !s.photoUrl &&
+                    Boolean(s.localPhotoDataUrl) &&
+                    (s.moderationStatus === 'pending' || s.moderationStatus === 'approved'),
+                ).length;
+                const missingPhotoCount = mySightings.filter((s) => s.photoIssue === 'missing').length;
+                const invalidUrlCount = mySightings.filter((s) => s.photoIssue === 'invalid_url').length;
+                const totalAffected = localOnlyCount + missingPhotoCount + invalidUrlCount;
+                if (totalAffected === 0) return null;
+                const parts: string[] = [];
+                if (localOnlyCount > 0) {
+                  parts.push(`${localOnlyCount} waiting to upload from this device`);
+                }
+                if (missingPhotoCount > 0) {
+                  parts.push(`${missingPhotoCount} missing an uploaded copy`);
+                }
+                if (invalidUrlCount > 0) {
+                  parts.push(`${invalidUrlCount} with a temporary or invalid image link`);
+                }
+                return (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#FDE68A] bg-[#FFFBEB] px-4 py-3.5 text-xs text-[#78350F]">
+                    <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                      <div className="space-y-0.5">
+                        <p className="font-semibold">
+                          Photo storage audit: {totalAffected}{' '}
+                          {totalAffected === 1 ? 'sighting needs' : 'sightings need'} a permanent cloud photograph
+                        </p>
+                        <p className="leading-relaxed opacity-90">
+                          All existing sighting records are preserved ({parts.join(' · ')}). Use{' '}
+                          {localOnlyCount > 0 ? 'Recover saved photos or ' : ''}Re-upload photo on each card once cloud storage is active.
+                        </p>
+                      </div>
+                    </div>
+                    {localOnlyCount > 0 && (
+                      <button
+                        type="button"
+                        disabled={recoveringAll || Boolean(photoBusyId)}
+                        onClick={() => void handleRecoverAllLocalPhotos()}
+                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[#78350F] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#5C280B] disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {recoveringAll ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                        {recoveringAll ? 'Recovering…' : `Recover saved photos (${localOnlyCount})`}
+                      </button>
+                    )}
+                  </div>
+                );
+              })()}
               {mySightings.map((item) => {
                 const mod = getModerationMeta(item.moderationStatus);
                 const isEditing = editingId === item.id;
@@ -1304,11 +1574,15 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
                           <div className="space-y-2 rounded-xl border border-[#FDE68A] bg-[#FFFBEB]/80 px-3.5 py-2.5 text-xs text-[#78350F]">
                             <div className="flex flex-wrap items-center justify-between gap-2.5">
                               <span>
-                                {item.localPhotoDataUrl
-                                  ? 'Saved on this device only — not yet uploaded to Firebase Storage.'
-                                  : item.hasLocalPhoto
-                                    ? 'Original photograph is not stored on this device and was not uploaded to cloud storage.'
-                                    : 'No photograph is attached to this sighting.'}
+                                {item.localPhotoDataUrl && !item.hasLocalPhoto
+                                  ? 'In memory only — browser blocked local cache; preview will clear on sign-out until uploaded.'
+                                  : item.localPhotoDataUrl
+                                    ? 'Saved on this device only — not yet uploaded to cloud storage.'
+                                    : item.photoIssue === 'invalid_url'
+                                      ? 'This sighting had a temporary or invalid image URL. Use Re-upload photo to attach a permanent image.'
+                                      : item.hasLocalPhoto
+                                        ? 'Original photograph is not on this device and was not uploaded to cloud storage.'
+                                        : 'No photograph is attached to this sighting.'}
                                 {item.moderationStatus === 'approved' && !isAdmin
                                   ? ' Uploading a photo will return this sighting to Pending review.'
                                   : ''}
@@ -1317,7 +1591,7 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
                                 {item.localPhotoDataUrl && (
                                   <button
                                     type="button"
-                                    disabled={Boolean(photoBusyId)}
+                                    disabled={recoveringAll || Boolean(photoBusyId)}
                                     onClick={() => void handleRetryPhoto(item)}
                                     className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg bg-[#78350F] px-3 py-1 text-xs font-semibold text-white hover:bg-[#5C280B] disabled:opacity-50 whitespace-nowrap"
                                   >
@@ -1335,14 +1609,14 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
                                 )}
                                 <button
                                   type="button"
-                                  disabled={Boolean(photoBusyId)}
+                                  disabled={recoveringAll || Boolean(photoBusyId)}
                                   onClick={() => triggerRepairPhotoPicker(item)}
                                   className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-[#F59E0B]/50 bg-white px-3 py-1 text-xs font-semibold text-[#78350F] hover:bg-[#FEF3C7] disabled:opacity-50 whitespace-nowrap"
                                 >
                                   <ImagePlus className="h-3.5 w-3.5" aria-hidden="true" />
                                   {item.localPhotoDataUrl
                                     ? 'Replace photo'
-                                    : item.hasLocalPhoto
+                                    : item.hasLocalPhoto || item.photoIssue === 'invalid_url'
                                       ? 'Re-upload photo'
                                       : 'Upload photo'}
                                 </button>
@@ -1363,28 +1637,11 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
                                   </p>
                                 )}
                                 {photoErrors[item.id].actionUrl && photoErrors[item.id].actionLabel && (
-                                  <div className="pl-5 pt-0.5 flex flex-wrap items-center gap-3">
-                                    <a
-                                      href={photoErrors[item.id].actionUrl}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      className="inline-flex items-center gap-1 font-semibold underline underline-offset-2 hover:opacity-80"
-                                    >
-                                      {photoErrors[item.id].actionLabel}
-                                      <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                                    </a>
-                                    {photoErrors[item.id].actionUrl === FIREBASE_STORAGE_CONSOLE_URL && (
-                                      <a
-                                        href={FIREBASE_STORAGE_RULES_CONSOLE_URL}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        className="inline-flex items-center gap-1 font-semibold underline underline-offset-2 hover:opacity-80"
-                                      >
-                                        Open Storage Rules
-                                        <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                                      </a>
-                                    )}
-                                  </div>
+                                  <StorageActionLinks
+                                    actionUrl={photoErrors[item.id].actionUrl!}
+                                    actionLabel={photoErrors[item.id].actionLabel!}
+                                    className="pl-5 pt-0.5 flex flex-wrap items-center gap-3"
+                                  />
                                 )}
                               </div>
                             )}
@@ -1626,9 +1883,11 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
                           <div className="space-y-2 pt-1 text-xs text-[#78350F]">
                             <div className="flex flex-wrap items-center gap-2">
                               <span>
-                                {item.hasLocalPhoto
-                                  ? "Reporter's photograph was saved locally only and has not uploaded to Firebase Storage."
-                                  : 'No shared photograph is linked to this sighting.'}
+                                {item.photoIssue === 'invalid_url'
+                                  ? 'This sighting had a temporary or invalid image URL. Use Attach photo to upload a permanent image.'
+                                  : item.hasLocalPhoto
+                                    ? "Reporter's photograph was saved locally only and has not uploaded to cloud storage."
+                                    : 'No shared photograph is linked to this sighting.'}
                               </span>
                               {item.localPhotoDataUrl && (
                                 <button
@@ -1674,17 +1933,11 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
                                   </p>
                                 )}
                                 {photoErrors[item.id].actionUrl && photoErrors[item.id].actionLabel && (
-                                  <div className="pl-5 pt-0.5">
-                                    <a
-                                      href={photoErrors[item.id].actionUrl}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      className="inline-flex items-center gap-1 font-semibold underline underline-offset-2 hover:opacity-80"
-                                    >
-                                      {photoErrors[item.id].actionLabel}
-                                      <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                                    </a>
-                                  </div>
+                                  <StorageActionLinks
+                                    actionUrl={photoErrors[item.id].actionUrl!}
+                                    actionLabel={photoErrors[item.id].actionLabel!}
+                                    className="pl-5 pt-0.5 flex flex-wrap items-center gap-3"
+                                  />
                                 )}
                               </div>
                             )}
