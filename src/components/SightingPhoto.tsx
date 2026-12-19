@@ -36,12 +36,11 @@ export const SightingPhoto: React.FC<SightingPhotoProps> = ({
 }) => {
   const candidates = useMemo(() => {
     const list: string[] = [];
-    if (photoUrl && isSafeImageDisplayUrl(photoUrl)) list.push(photoUrl);
-    if (
-      localPhotoDataUrl &&
-      isSafeImageDisplayUrl(localPhotoDataUrl) &&
-      localPhotoDataUrl !== photoUrl
-    ) {
+    if (photoUrl && isSafeImageDisplayUrl(photoUrl)) {
+      list.push(photoUrl);
+      return list;
+    }
+    if (localPhotoDataUrl && isSafeImageDisplayUrl(localPhotoDataUrl)) {
       list.push(localPhotoDataUrl);
     }
     return list;
@@ -152,7 +151,7 @@ export const SightingPhoto: React.FC<SightingPhotoProps> = ({
         key={`${candidatesKey}_${candidateIndex}_${retryNonce}`}
         src={activeSrc}
         alt={alt}
-        loading="lazy"
+        loading="eager"
         decoding="async"
         referrerPolicy="no-referrer"
         onLoad={() => setLoaded(true)}

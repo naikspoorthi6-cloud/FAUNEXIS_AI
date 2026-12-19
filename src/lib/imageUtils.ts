@@ -9,14 +9,16 @@ export interface PreparedImage {
   height: number;
   /** Deterministic SHA-256 hex digest of the normalized image bytes (populated lazily if needed). */
   hash?: string;
+  /** Client-side preprocessing duration in milliseconds (runtime telemetry only). */
+  preprocessMs?: number;
 }
 
 const ACCEPTED_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
-const MAX_UPLOAD_DIMENSION = 1024;
-const COMPACT_UPLOAD_DIMENSION = 896;
-const TARGET_MAX_BASE64_CHARS = 480_000;
-const HARD_MAX_BASE64_CHARS = 650_000;
-const THUMB_DIMENSION = 360;
+const MAX_UPLOAD_DIMENSION = 960;
+const COMPACT_UPLOAD_DIMENSION = 800;
+const TARGET_MAX_BASE64_CHARS = 380_000;
+const HARD_MAX_BASE64_CHARS = 580_000;
+const THUMB_DIMENSION = 320;
 const MAX_RAW_FILE_BYTES = 20 * 1024 * 1024;
 
 export function loadImageElement(src: string): Promise<HTMLImageElement> {
@@ -28,13 +30,12 @@ export function loadImageElement(src: string): Promise<HTMLImageElement> {
   });
 }
 
-function renderResizedDataUrl(
+function renderResizedToCanvas(
   source: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement,
   srcWidth: number,
   srcHeight: number,
   maxDimension: number,
-  quality: number,
-): { dataUrl: string; width: number; height: number } {
+): HTMLCanvasElement {
   const scale = Math.min(1, maxDimension / Math.max(srcWidth, srcHeight, 1));
   const width = Math.max(1, Math.round(srcWidth * scale));
   const height = Math.max(1, Math.round(srcHeight * scale));
@@ -46,31 +47,62 @@ function renderResizedDataUrl(
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(source, 0, 0, width, height);
-  return {
-    dataUrl: canvas.toDataURL('image/jpeg', quality),
-    width,
-    height,
-  };
+  return canvas;
 }
 
-function renderAdaptiveUpload(
+function releaseCanvas(canvas: HTMLCanvasElement): void {
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+function renderAdaptiveUploadWithThumb(
   source: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement,
   srcWidth: number,
   srcHeight: number,
   initialQuality: number,
-): { dataUrl: string; base64: string; width: number; height: number } {
-  let result = renderResizedDataUrl(source, srcWidth, srcHeight, MAX_UPLOAD_DIMENSION, initialQuality);
-  let base64 = result.dataUrl.replace(/^data:image\/jpeg;base64,/, '');
+  thumbQuality: number,
+): {
+  dataUrl: string;
+  base64: string;
+  thumbnailDataUrl: string;
+  width: number;
+  height: number;
+} {
+  let uploadCanvas = renderResizedToCanvas(source, srcWidth, srcHeight, MAX_UPLOAD_DIMENSION);
+  let dataUrl = uploadCanvas.toDataURL('image/jpeg', initialQuality);
+  let base64 = dataUrl.replace(/^data:image\/jpeg;base64,/, '');
 
   if (base64.length > TARGET_MAX_BASE64_CHARS) {
-    result = renderResizedDataUrl(source, srcWidth, srcHeight, MAX_UPLOAD_DIMENSION, 0.72);
-    base64 = result.dataUrl.replace(/^data:image\/jpeg;base64,/, '');
+    dataUrl = uploadCanvas.toDataURL('image/jpeg', 0.7);
+    base64 = dataUrl.replace(/^data:image\/jpeg;base64,/, '');
   }
   if (base64.length > HARD_MAX_BASE64_CHARS) {
-    result = renderResizedDataUrl(source, srcWidth, srcHeight, COMPACT_UPLOAD_DIMENSION, 0.68);
-    base64 = result.dataUrl.replace(/^data:image\/jpeg;base64,/, '');
+    const compactCanvas = renderResizedToCanvas(
+      uploadCanvas,
+      uploadCanvas.width,
+      uploadCanvas.height,
+      COMPACT_UPLOAD_DIMENSION,
+    );
+    releaseCanvas(uploadCanvas);
+    uploadCanvas = compactCanvas;
+    dataUrl = uploadCanvas.toDataURL('image/jpeg', 0.66);
+    base64 = dataUrl.replace(/^data:image\/jpeg;base64,/, '');
   }
-  return { ...result, base64 };
+
+  // Downscale thumbnail from the already-resized canvas instead of resampling the full original image
+  const thumbCanvas = renderResizedToCanvas(
+    uploadCanvas,
+    uploadCanvas.width,
+    uploadCanvas.height,
+    THUMB_DIMENSION,
+  );
+  const thumbnailDataUrl = thumbCanvas.toDataURL('image/jpeg', thumbQuality);
+  const width = uploadCanvas.width;
+  const height = uploadCanvas.height;
+  releaseCanvas(thumbCanvas);
+  releaseCanvas(uploadCanvas);
+
+  return { dataUrl, base64, thumbnailDataUrl, width, height };
 }
 
 function base64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
@@ -123,35 +155,42 @@ export async function ensureImageHash(image: PreparedImage): Promise<string> {
 }
 
 export async function prepareImageFile(file: File): Promise<PreparedImage> {
-  if (!file.type || !ACCEPTED_TYPES.has(file.type.toLowerCase())) {
-    if (!file.type.startsWith('image/')) {
+  const mime = (file.type || '').toLowerCase();
+  const hasSupportedExt = /\.(jpe?g|png|webp|heic|heif)$/i.test(file.name || '');
+  if (!mime) {
+    if (!hasSupportedExt) {
       throw new Error('Please choose a valid JPEG, PNG, or WebP photograph.');
     }
+  } else if (!ACCEPTED_TYPES.has(mime) && mime !== 'image/jpg' && !mime.startsWith('image/')) {
+    throw new Error('Please choose a valid JPEG, PNG, or WebP photograph.');
   }
   if (file.size > MAX_RAW_FILE_BYTES) {
     throw new Error('Image file is larger than 20 MB. Please choose a smaller photograph.');
   }
 
+  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const objectUrl = URL.createObjectURL(file);
   try {
     const img = await loadImageElement(objectUrl);
-    const full = renderAdaptiveUpload(img, img.naturalWidth || img.width, img.naturalHeight || img.height, 0.82);
-    const thumb = renderResizedDataUrl(
-      img,
-      img.naturalWidth || img.width,
-      img.naturalHeight || img.height,
-      THUMB_DIMENSION,
-      0.72,
+    const natW = img.naturalWidth || img.width;
+    const natH = img.naturalHeight || img.height;
+    const prepared = renderAdaptiveUploadWithThumb(img, natW, natH, 0.78, 0.68);
+    const hash = await computeSha256HexFromBase64(prepared.base64);
+    const preprocessMs = Math.round(
+      (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0,
     );
-    const hash = await computeSha256HexFromBase64(full.base64);
+    console.info(
+      `[FAUNEXIS Perf] preprocess rawBytes=${file.size} outBase64Chars=${prepared.base64.length} dims=${prepared.width}x${prepared.height} preprocessMs=${preprocessMs}`,
+    );
     return {
-      dataUrl: full.dataUrl,
-      base64: full.base64,
+      dataUrl: prepared.dataUrl,
+      base64: prepared.base64,
       mimeType: 'image/jpeg',
-      thumbnailDataUrl: thumb.dataUrl,
-      width: full.width,
-      height: full.height,
+      thumbnailDataUrl: prepared.thumbnailDataUrl,
+      width: prepared.width,
+      height: prepared.height,
       hash,
+      preprocessMs,
     };
   } finally {
     URL.revokeObjectURL(objectUrl);
@@ -164,15 +203,19 @@ export function captureVideoFrame(video: HTMLVideoElement): PreparedImage {
   if (!vw || !vh) {
     throw new Error('Camera feed is not ready yet.');
   }
-  const full = renderAdaptiveUpload(video, vw, vh, 0.84);
-  const thumb = renderResizedDataUrl(video, vw, vh, THUMB_DIMENSION, 0.72);
+  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const prepared = renderAdaptiveUploadWithThumb(video, vw, vh, 0.78, 0.7);
+  const preprocessMs = Math.round(
+    (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0,
+  );
   return {
-    dataUrl: full.dataUrl,
-    base64: full.base64,
+    dataUrl: prepared.dataUrl,
+    base64: prepared.base64,
     mimeType: 'image/jpeg',
-    thumbnailDataUrl: thumb.dataUrl,
-    width: full.width,
-    height: full.height,
+    thumbnailDataUrl: prepared.thumbnailDataUrl,
+    width: prepared.width,
+    height: prepared.height,
+    preprocessMs,
   };
 }
 

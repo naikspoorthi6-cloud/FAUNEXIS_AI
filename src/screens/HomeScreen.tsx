@@ -121,8 +121,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const renderRecordGrid = (items: DetectionRecord[]) => (
     <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
       {items.map((rec) => {
-        const thumb = rec.thumbnailDataUrl || rec.imageDataUrl;
-        const thumbBroken = failedImages[`rec_${rec.id}`];
+        const thumb = rec.photoUrl || rec.thumbnailDataUrl || rec.imageDataUrl;
+        const thumbKey = `rec_${rec.id}_${thumb || ''}`;
+        const thumbBroken = failedImages[thumbKey];
         return (
           <button
             key={rec.id}
@@ -135,8 +136,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 <img
                   src={thumb}
                   alt={rec.primaryName}
+                  loading="eager"
                   referrerPolicy="no-referrer"
-                  onError={() => markFailed(`rec_${rec.id}`)}
+                  onError={() => markFailed(thumbKey)}
                   className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                 />
               ) : (
@@ -633,7 +635,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             </h2>
             <p className="mt-2 text-sm leading-relaxed text-ink-700">
               {user && user.emailVerified
-                ? `Signed in as ${user.displayName || user.email}. Analyzed identifications and sighting reports sync with Cloud Firestore while local history photos stay private on your device.`
+                ? `Signed in as ${user.displayName || user.email}. Analyzed identifications, sighting reports, and their photographs sync across your devices via Cloud Firestore and ImageKit cloud storage.`
                 : user
                   ? `Signed in as ${user.email}, but your account email is not verified. Detections are saved locally on this device only.`
                   : 'Sign in with Google to back up your analyzed detection records, submit wildlife sightings, and track review status.'}

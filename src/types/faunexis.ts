@@ -77,6 +77,29 @@ export interface SpeciesCandidate {
   confidencePct: number;
 }
 
+export interface SpeciesDetailsEntry {
+  naturalHabitat: string;
+  geographicDistribution: string;
+  diet: string;
+  behaviour?: string;
+  generalCharacteristics: string;
+  interestingFacts: string[];
+  generalThreats?: string[];
+  protectionNotes?: string;
+}
+
+export interface AnalysisTimings {
+  preprocessMs?: number;
+  geminiMs?: number;
+  parseMs?: number;
+  serverTotalMs?: number;
+  clientRoundTripMs?: number;
+  detailsMs?: number;
+  conservationMs?: number;
+  uploadMs?: number;
+  firestoreMs?: number;
+}
+
 /** Runtime-only provenance metadata (never persisted to Firestore). */
 export interface AnalysisMeta {
   engine: AnalysisEngine;
@@ -88,6 +111,7 @@ export interface AnalysisMeta {
   speciesCatalogSize?: number;
   verificationLevel?: 'cloud-ai' | 'local-estimate';
   candidatesByAnimalId?: Record<string, SpeciesCandidate[]>;
+  timings?: AnalysisTimings;
 }
 
 export type AnalysisErrorCategory =
@@ -124,6 +148,10 @@ export interface DetectionRecord {
   /** Epoch milliseconds for uniform rendering across Firestore & local records. */
   createdAtMs: number;
   updatedAtMs: number;
+  /** Permanent cloud photo URL (ImageKit) bound to owner UID and detection ID. */
+  photoUrl?: string | null;
+  /** Permanent cloud storage file ID (ImageKit fileId) for cleanup and lookup. */
+  photoFileId?: string | null;
   /** Local object URL / data URL populated from IndexedDB when available. */
   thumbnailDataUrl?: string | null;
   imageDataUrl?: string | null;

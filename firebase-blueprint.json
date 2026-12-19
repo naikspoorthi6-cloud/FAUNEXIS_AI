@@ -69,7 +69,7 @@
     },
     "DetectionRecord": {
       "title": "DetectionRecord",
-      "description": "Compact structured result of an animal identification session. Photos are kept locally in IndexedDB and never stored as base64 in Firestore.",
+      "description": "Compact structured result of an animal identification session. Photos upload to permanent ImageKit cloud storage under the owner's private folder when signed in (with optional local IndexedDB caching) and are never stored as base64 in Firestore.",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -132,6 +132,18 @@
         "hasLocalPhoto": {
           "type": "boolean",
           "description": "Indicates whether a compressed photograph was saved locally on the originating device."
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 1000,
+          "pattern": "^https://ik\\.imagekit\\.io/[a-zA-Z0-9_\\-]+/faunexis/detections/[a-zA-Z0-9_%.\\-/?=&]+$",
+          "description": "Optional permanent ImageKit HTTPS URL bound to the owner UID and detection ID; never a base64 or blob URL."
+        },
+        "photoFileId": {
+          "type": "string",
+          "maxLength": 200,
+          "pattern": "^[a-zA-Z0-9_\\-./]+$",
+          "description": "Optional ImageKit file identifier for safe lookup and deletion."
         },
         "animals": {
           "type": "array",

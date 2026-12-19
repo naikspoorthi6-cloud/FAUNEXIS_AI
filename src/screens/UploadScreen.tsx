@@ -36,9 +36,9 @@ const ERROR_TITLES: Record<AnalysisErrorCategory, string> = {
 };
 
 const ANALYSIS_STAGES = [
-  'Validating photograph quality',
-  'Verifying whether a real animal is present',
-  'Identifying species, markings, and classification',
+  'Checking photograph quality',
+  'Detecting real animals in frame',
+  'Identifying species and visible markings',
 ];
 
 export const UploadScreen: React.FC<UploadScreenProps> = ({

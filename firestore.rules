@@ -119,6 +119,20 @@ service cloud.firestore {
       );
     }
 
+    function isValidDetectionPhotoUrl(url) {
+      return url == null || (
+        url is string
+        && url.size() <= 1000
+        && url.matches('^https://ik\\.imagekit\\.io/[a-zA-Z0-9_\\-]+/faunexis/detections/[a-zA-Z0-9_%.\\-/?=&]+$')
+      );
+    }
+
+    function isBoundDetectionPhotoUrl(url, ownerUid, detectionId) {
+      return url is string
+        && url.size() <= 1000
+        && url.matches('^https://ik\\.imagekit\\.io/[a-zA-Z0-9_\\-]+/faunexis/detections/' + ownerUid + '/' + detectionId + '(_[a-zA-Z0-9_\\-]+)?\\.(jpg|jpeg|png|webp)(\\?[a-zA-Z0-9_%.\\-&=]+)?$');
+    }
+
     function isValidAnimal(a) {
       // Exact 12-key check via size() == 12 combined with direct access of all 12 keys
       // keeps per-request expression count well below Firestore's 1,000-expression limit.
@@ -190,7 +204,24 @@ service cloud.firestore {
     function isValidDetection(data) {
       let keys = data.keys().toSet();
       return data is map
-        && keys.size() == 14
+        && keys.size() >= 14
+        && keys.size() <= 16
+        && keys.hasAll([
+          'ownerId',
+          'status',
+          'summaryMessage',
+          'source',
+          'animalCount',
+          'primaryName',
+          'primaryCategory',
+          'primaryConfidence',
+          'hasLocalPhoto',
+          'animals',
+          'isSaved',
+          'userNotes',
+          'createdAt',
+          'updatedAt'
+        ])
         && keys.hasOnly([
           'ownerId',
           'status',
@@ -201,6 +232,8 @@ service cloud.firestore {
           'primaryCategory',
           'primaryConfidence',
           'hasLocalPhoto',
+          'photoUrl',
+          'photoFileId',
           'animals',
           'isSaved',
           'userNotes',
@@ -220,6 +253,8 @@ service cloud.firestore {
         && data.primaryConfidence >= 0
         && data.primaryConfidence <= 100
         && data.hasLocalPhoto is bool
+        && (!('photoUrl' in data) || isValidDetectionPhotoUrl(data.photoUrl))
+        && (!('photoFileId' in data) || isValidSightingPhotoFileId(data.photoFileId))
         && data.animals is list
         && data.animals.size() <= 15
         && data.animals.size() == data.animalCount
@@ -520,6 +555,8 @@ service cloud.firestore {
           && isValidId(userId)
           && isValidId(detectionId)
           && isValidDetection(incoming())
+          && (!('photoUrl' in incoming()) || incoming().photoUrl == null || isBoundDetectionPhotoUrl(incoming().photoUrl, userId, detectionId))
+          && (!('photoFileId' in incoming()) || incoming().photoFileId == null || ('photoUrl' in incoming() && incoming().photoUrl != null))
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && exists(/databases/$(database)/documents/users/$(userId));
@@ -536,7 +573,17 @@ service cloud.firestore {
             // Action: Toggle saved bookmark (AI outcome stays permanently locked)
             incoming().diff(existing()).affectedKeys().hasOnly(['isSaved', 'updatedAt']) ||
             // Action: Update personal field notes and optional bookmark state
-            incoming().diff(existing()).affectedKeys().hasOnly(['isSaved', 'userNotes', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['isSaved', 'userNotes', 'updatedAt']) ||
+            // Action: Attach or replace permanent cloud photograph (AI outcome stays locked)
+            (
+              (
+                !('photoUrl' in incoming())
+                || incoming().photoUrl == null
+                || isBoundDetectionPhotoUrl(incoming().photoUrl, userId, detectionId)
+              )
+              && (!('photoFileId' in incoming()) || incoming().photoFileId == null || ('photoUrl' in incoming() && incoming().photoUrl != null))
+              && incoming().diff(existing()).affectedKeys().hasOnly(['photoUrl', 'photoFileId', 'hasLocalPhoto', 'updatedAt'])
+            )
           );
 
         allow delete: if isVerifiedOwner(userId)

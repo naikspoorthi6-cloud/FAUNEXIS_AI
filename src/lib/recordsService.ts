@@ -6,6 +6,7 @@ import {
   getDoc,
   getDocFromServer,
   getDocs,
+  getDocsFromServer,
   limit,
   query,
   serverTimestamp,
@@ -42,11 +43,21 @@ import {
   clampString,
   deriveRecordSummary,
   generateSafeId,
+  isImageKitDetectionUrl,
+  isSafeDetectionPhotoUrl,
   isValidDocumentId,
+  isValidSightingPhotoFileId,
   sanitizeAnalysisResponse,
   sanitizePreferences,
   SCHEMA_LIMITS,
 } from './schemaLimits';
+import {
+  classifyStorageError,
+  runDedupedUploadWithRetry,
+  type StorageUploadError,
+  type StorageUploadOutcome,
+} from './sightingPhotoUpload';
+import { blobToBase64, dataUrlToCompactJpegBlob } from './sightingsService';
 
 function timestampToMs(val: unknown): number {
   if (val instanceof Timestamp) return val.toMillis();
@@ -128,6 +139,384 @@ export async function saveUserPreferences(
   }
 }
 
+async function getDocsPreferServer(q: ReturnType<typeof query>) {
+  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  if (!isOffline) {
+    try {
+      return await getDocsFromServer(q);
+    } catch (err) {
+      const code =
+        err && typeof err === 'object' && 'code' in err
+          ? String((err as { code?: unknown }).code ?? '').toLowerCase()
+          : '';
+      if (code === 'unavailable' || code === 'failed-precondition') {
+        return getDocs(q);
+      }
+      throw err;
+    }
+  }
+  return getDocs(q);
+}
+
+const DETECTION_UPLOAD_TIMEOUT_MS = 35_000;
+const DETECTION_CHECK_TIMEOUT_MS = 10_000;
+
+async function deleteDetectionCloudPhotoQuietly(
+  photoUrl: string | null | undefined,
+  photoFileId: string | null | undefined,
+  user?: User | null,
+): Promise<void> {
+  if (!photoUrl || !isImageKitDetectionUrl(photoUrl) || !photoFileId || !user || typeof fetch !== 'function') {
+    return;
+  }
+  try {
+    const token = await user.getIdToken();
+    await fetch(`/api/detections/photo?fileId=${encodeURIComponent(photoFileId)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
+async function uploadDetectionPhotoViaApi(params: {
+  idToken: string;
+  detectionId: string;
+  blob: Blob;
+}): Promise<{ url: string; fileId: string }> {
+  const imageBase64 = await blobToBase64(params.blob);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DETECTION_UPLOAD_TIMEOUT_MS);
+  try {
+    const res = await fetch('/api/detections/upload-photo', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.idToken}`,
+      },
+      body: JSON.stringify({
+        detectionId: params.detectionId,
+        mimeType: params.blob.type || 'image/jpeg',
+        imageBase64,
+      }),
+      signal: controller.signal,
+    });
+    const body = (await res.json().catch(() => null)) as {
+      url?: unknown;
+      fileId?: unknown;
+      error?: unknown;
+      code?: unknown;
+      httpStatus?: unknown;
+      serverMessage?: unknown;
+    } | null;
+    if (!res.ok) {
+      const retryAfterHeader = res.headers.get('retry-after');
+      const retryAfterSec = retryAfterHeader ? Number(retryAfterHeader) : null;
+      const errObj = new Error(
+        typeof body?.error === 'string' && body.error
+          ? body.error
+          : `ImageKit upload failed (HTTP ${res.status}).`,
+      ) as Error & {
+        code?: string;
+        status?: number;
+        serverResponse?: string;
+        retryAfterSec?: number | null;
+      };
+      errObj.code = typeof body?.code === 'string' ? body.code : undefined;
+      errObj.status = typeof body?.httpStatus === 'number' ? body.httpStatus : res.status;
+      errObj.serverResponse =
+        typeof body?.serverMessage === 'string'
+          ? body.serverMessage
+          : typeof body?.error === 'string'
+            ? body.error
+            : '';
+      if (retryAfterSec && Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+        errObj.retryAfterSec = Math.ceil(retryAfterSec);
+      }
+      throw errObj;
+    }
+    const url = typeof body?.url === 'string' ? body.url.trim() : '';
+    const fileId = typeof body?.fileId === 'string' ? body.fileId.trim() : '';
+    if (!url || !fileId) {
+      throw new Error('ImageKit upload succeeded but did not return a permanent URL and file ID.');
+    }
+    return { url, fileId };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function uploadDetectionPhoto(
+  user: User,
+  detectionId: string,
+  dataUrl: string,
+  options?: { onProgress?: (percent: number) => void; force?: boolean },
+): Promise<StorageUploadOutcome> {
+  const storagePath = `faunexis/detections/${user.uid}/${detectionId}`;
+  const bucket = 'imagekit';
+
+  if (!user.emailVerified) {
+    const err = classifyStorageError(
+      { code: 'storage/unauthorized', status: 403, message: 'Email verification is required.' },
+      { bucket, storagePath, provider: 'imagekit' },
+    );
+    return { uploaded: false, photoUrl: null, photoFileId: null, provider: null, error: err };
+  }
+
+  let blob: Blob;
+  try {
+    blob = await dataUrlToCompactJpegBlob(dataUrl);
+  } catch (err) {
+    const classified = classifyStorageError(err, { bucket, storagePath, provider: 'imagekit' });
+    return { uploaded: false, photoUrl: null, photoFileId: null, provider: null, error: classified };
+  }
+
+  return runDedupedUploadWithRetry({
+    dedupeKey: `detection:${user.uid}:${detectionId}`,
+    expectedOwnerUid: user.uid,
+    expectedSightingId: detectionId,
+    bucket,
+    storagePath,
+    maxRetries: 2,
+    baseDelayMs: 800,
+    force: Boolean(options?.force),
+    validateUrl: (url) => isSafeDetectionPhotoUrl(url, user.uid, detectionId),
+    performAttempt: async (attempt) => {
+      options?.onProgress?.(attempt > 0 ? 15 : 10);
+      const idToken = await user.getIdToken(Boolean(options?.force) || attempt > 0);
+      options?.onProgress?.(35);
+      const uploaded = await uploadDetectionPhotoViaApi({ idToken, detectionId, blob });
+      if (!isSafeDetectionPhotoUrl(uploaded.url, user.uid, detectionId)) {
+        throw new Error('Returned ImageKit URL failed path validation.');
+      }
+      if (!isValidSightingPhotoFileId(uploaded.fileId)) {
+        throw new Error('Returned ImageKit file ID failed validation.');
+      }
+      options?.onProgress?.(100);
+      return { url: uploaded.url, fileId: uploaded.fileId, provider: 'imagekit' as const };
+    },
+  });
+}
+
+export interface FindDetectionCloudPhotoResult {
+  found: boolean;
+  url: string | null;
+  fileId: string | null;
+  error: string | null;
+}
+
+export async function findAndLinkDetectionCloudPhoto(
+  user: User,
+  record: DetectionRecord,
+): Promise<FindDetectionCloudPhotoResult> {
+  if (!user.emailVerified || record.storageScope !== 'cloud' || record.ownerId !== user.uid) {
+    return { found: false, url: null, fileId: null, error: 'Sign in with the record owner account to check cloud storage.' };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DETECTION_CHECK_TIMEOUT_MS);
+  try {
+    const token = await user.getIdToken();
+    const res = await fetch(
+      `/api/detections/cloud-photo?detectionId=${encodeURIComponent(record.id)}`,
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}` },
+        signal: controller.signal,
+      },
+    );
+    const body = (await res.json().catch(() => null)) as {
+      found?: unknown;
+      url?: unknown;
+      fileId?: unknown;
+      error?: unknown;
+    } | null;
+    if (!res.ok) {
+      return {
+        found: false,
+        url: null,
+        fileId: null,
+        error: typeof body?.error === 'string' ? body.error : `Cloud check failed (HTTP ${res.status}).`,
+      };
+    }
+    const url = typeof body?.url === 'string' ? body.url.trim() : '';
+    const fileId = typeof body?.fileId === 'string' ? body.fileId.trim() : '';
+    if (body?.found !== true || !url || !fileId) {
+      return { found: false, url: null, fileId: null, error: null };
+    }
+    if (
+      !isSafeDetectionPhotoUrl(url, user.uid, record.id) ||
+      !isValidSightingPhotoFileId(fileId)
+    ) {
+      return { found: false, url: null, fileId: null, error: 'Cloud photo reference failed validation.' };
+    }
+
+    await updateDoc(doc(db, 'users', user.uid, 'detections', record.id), {
+      photoUrl: url,
+      photoFileId: fileId,
+      updatedAt: serverTimestamp(),
+    });
+    return { found: true, url, fileId, error: null };
+  } catch (err) {
+    return {
+      found: false,
+      url: null,
+      fileId: null,
+      error: err instanceof Error ? err.message : 'Could not check cloud storage right now.',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface DetectionPhotoActionResult {
+  record: DetectionRecord;
+  error: StorageUploadError | null;
+}
+
+export async function retryDetectionPhotoUpload(
+  user: User,
+  record: DetectionRecord,
+  options?: { onProgress?: (percent: number) => void },
+): Promise<DetectionPhotoActionResult> {
+  // First check whether the photo already reached ImageKit before re-uploading
+  const existing = await findAndLinkDetectionCloudPhoto(user, record);
+  if (existing.found && existing.url && existing.fileId) {
+    return {
+      record: {
+        ...record,
+        photoUrl: existing.url,
+        photoFileId: existing.fileId,
+        updatedAtMs: Date.now(),
+      },
+      error: null,
+    };
+  }
+
+  const localSource = record.imageDataUrl || record.thumbnailDataUrl;
+  if (!localSource) {
+    return {
+      record,
+      error: {
+        code: 'INVALID_IMAGE',
+        retryable: false,
+        setupRequired: false,
+        message: 'No local photograph is stored on this device. Use Attach photo to upload it from your gallery.',
+      },
+    };
+  }
+
+  const outcome = await uploadDetectionPhoto(user, record.id, localSource, {
+    ...options,
+    force: true,
+  });
+  if (!outcome.uploaded || !outcome.photoUrl || !outcome.photoFileId) {
+    return { record, error: outcome.error };
+  }
+
+  const docPath = `users/${user.uid}/detections/${record.id}`;
+  try {
+    await updateDoc(doc(db, 'users', user.uid, 'detections', record.id), {
+      photoUrl: outcome.photoUrl,
+      photoFileId: outcome.photoFileId,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    await deleteDetectionCloudPhotoQuietly(outcome.photoUrl, outcome.photoFileId, user);
+    handleFirestoreError(err, OperationType.UPDATE, docPath);
+  }
+
+  return {
+    record: {
+      ...record,
+      photoUrl: outcome.photoUrl,
+      photoFileId: outcome.photoFileId,
+      updatedAtMs: Date.now(),
+    },
+    error: null,
+  };
+}
+
+export async function attachPreuploadedPhotoToRecord(
+  user: User,
+  recordId: string,
+  photo: { photoUrl: string; photoFileId: string },
+): Promise<void> {
+  if (!user.emailVerified || !isValidDocumentId(recordId)) return;
+  const docPath = `users/${user.uid}/detections/${recordId}`;
+  try {
+    await withWriteTimeout(
+      updateDoc(doc(db, 'users', user.uid, 'detections', recordId), {
+        photoUrl: photo.photoUrl,
+        photoFileId: photo.photoFileId,
+        updatedAt: serverTimestamp(),
+      }),
+      NOTE_SAVE_TIMEOUT_MS,
+    );
+  } catch (err) {
+    if (isWriteTimeoutError(err)) {
+      throw err;
+    }
+    handleFirestoreError(err, OperationType.UPDATE, docPath);
+  }
+}
+
+export async function attachDetectionPhoto(params: {
+  user: User;
+  record: DetectionRecord;
+  imageDataUrl: string;
+  thumbnailDataUrl: string;
+  savePhotoLocally: boolean;
+  onProgress?: (percent: number) => void;
+}): Promise<DetectionPhotoActionResult> {
+  const { user, record, imageDataUrl, thumbnailDataUrl, savePhotoLocally, onProgress } = params;
+  const outcome = await uploadDetectionPhoto(user, record.id, imageDataUrl, {
+    onProgress,
+    force: true,
+  });
+  if (!outcome.uploaded || !outcome.photoUrl || !outcome.photoFileId) {
+    return { record, error: outcome.error };
+  }
+
+  let hasLocalPhoto = record.hasLocalPhoto;
+  if (savePhotoLocally) {
+    const saved = await saveLocalPhoto(record.id, imageDataUrl, thumbnailDataUrl);
+    if (saved) hasLocalPhoto = true;
+  }
+
+  const previousUrl = record.photoUrl ?? null;
+  const previousFileId = record.photoFileId ?? null;
+  const docPath = `users/${user.uid}/detections/${record.id}`;
+  try {
+    await updateDoc(doc(db, 'users', user.uid, 'detections', record.id), {
+      photoUrl: outcome.photoUrl,
+      photoFileId: outcome.photoFileId,
+      hasLocalPhoto,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    await deleteDetectionCloudPhotoQuietly(outcome.photoUrl, outcome.photoFileId, user);
+    handleFirestoreError(err, OperationType.UPDATE, docPath);
+  }
+
+  if (previousUrl && previousUrl !== outcome.photoUrl) {
+    void deleteDetectionCloudPhotoQuietly(previousUrl, previousFileId, user);
+  }
+
+  return {
+    record: {
+      ...record,
+      photoUrl: outcome.photoUrl,
+      photoFileId: outcome.photoFileId,
+      hasLocalPhoto,
+      imageDataUrl,
+      thumbnailDataUrl,
+      updatedAtMs: Date.now(),
+    },
+    error: null,
+  };
+}
+
 export async function loadDetectionHistory(user: User | null): Promise<DetectionRecord[]> {
   const photosMap = await getAllLocalPhotosMap();
 
@@ -139,13 +528,19 @@ export async function loadDetectionHistory(user: User | null): Promise<Detection
         where('ownerId', '==', user.uid),
         limit(100),
       );
-      const snap = await getDocs(q);
+      const snap = await getDocsPreferServer(q);
       const records: DetectionRecord[] = snap.docs.map((d) => {
         const data = d.data() as Record<string, unknown>;
+        const ownerId = String(data.ownerId ?? user.uid);
         const photo = photosMap.get(d.id);
+        const rawPhotoUrl = typeof data.photoUrl === 'string' ? data.photoUrl.trim() : null;
+        const photoUrl =
+          rawPhotoUrl && isSafeDetectionPhotoUrl(rawPhotoUrl, ownerId, d.id) ? rawPhotoUrl : null;
+        const rawFileId = typeof data.photoFileId === 'string' ? data.photoFileId.trim() : null;
+        const photoFileId = rawFileId && isValidSightingPhotoFileId(rawFileId) ? rawFileId : null;
         return {
           id: d.id,
-          ownerId: String(data.ownerId ?? user.uid),
+          ownerId,
           status: data.status as DetectionRecord['status'],
           summaryMessage: String(data.summaryMessage ?? ''),
           source: (data.source === 'camera' ? 'camera' : 'upload') as DetectionSource,
@@ -154,6 +549,8 @@ export async function loadDetectionHistory(user: User | null): Promise<Detection
           primaryCategory: (data.primaryCategory ?? 'None') as DetectionRecord['primaryCategory'],
           primaryConfidence: Number(data.primaryConfidence ?? 0),
           hasLocalPhoto: Boolean(photo || data.hasLocalPhoto),
+          photoUrl,
+          photoFileId,
           animals: Array.isArray(data.animals) ? (data.animals as IdentifiedAnimal[]) : [],
           isSaved: Boolean(data.isSaved),
           userNotes: typeof data.userNotes === 'string' ? data.userNotes : '',
@@ -192,6 +589,11 @@ export async function createDetectionRecord(params: {
   savePhotoLocally: boolean;
   isSaved: boolean;
   userNotes?: string;
+  recordId?: string;
+  preuploadedPhoto?: { photoUrl: string; photoFileId: string } | null;
+  skipAutoUpload?: boolean;
+  onPhotoUploadError?: (message: string) => void;
+  onTimings?: (timings: { profileMs: number; uploadMs: number; firestoreMs: number }) => void;
 }): Promise<DetectionRecord> {
   const {
     user,
@@ -202,9 +604,14 @@ export async function createDetectionRecord(params: {
     savePhotoLocally,
     isSaved,
     userNotes = '',
+    recordId,
+    preuploadedPhoto,
+    skipAutoUpload = false,
+    onPhotoUploadError,
+    onTimings,
   } = params;
 
-  const id = generateSafeId('det');
+  const id = recordId && isValidDocumentId(recordId) ? recordId : generateSafeId('det');
   const nowMs = Date.now();
 
   let photoStored = false;
@@ -214,24 +621,55 @@ export async function createDetectionRecord(params: {
 
   const isCloud = Boolean(user && user.emailVerified);
   const ownerId = isCloud && user ? user.uid : 'local';
-  const payload = deriveRecordSummary(analysis, source, ownerId, photoStored, isSaved, userNotes);
+  const clampedNotes = clampUtf8Length(
+    userNotes.trim().slice(0, SCHEMA_LIMITS.userNotesMaxLength),
+    SCHEMA_LIMITS.userNotesMaxLength,
+  );
+  const payload = deriveRecordSummary(analysis, source, ownerId, photoStored, isSaved, clampedNotes);
 
   if (isCloud && user) {
+    const profileStart = performance.now();
     await ensureUserProfile(user);
+    const profileMs = Math.round(performance.now() - profileStart);
+
+    let photoUrl: string | null = preuploadedPhoto?.photoUrl ?? null;
+    let photoFileId: string | null = preuploadedPhoto?.photoFileId ?? null;
+    let uploadMs = 0;
+
+    if (!photoUrl && !skipAutoUpload && imageDataUrl) {
+      const uploadStart = performance.now();
+      const uploadOutcome = await uploadDetectionPhoto(user, id, imageDataUrl);
+      uploadMs = Math.round(performance.now() - uploadStart);
+      if (uploadOutcome.uploaded && uploadOutcome.photoUrl && uploadOutcome.photoFileId) {
+        photoUrl = uploadOutcome.photoUrl;
+        photoFileId = uploadOutcome.photoFileId;
+      } else if (uploadOutcome.error) {
+        onPhotoUploadError?.(uploadOutcome.error.message);
+      }
+    }
+
     const docPath = `users/${user.uid}/detections/${id}`;
+    const fsStart = performance.now();
     try {
       await setDoc(doc(db, 'users', user.uid, 'detections', id), {
         ...payload,
+        ...(photoUrl ? { photoUrl, photoFileId } : {}),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     } catch (error) {
       if (photoStored) await deleteLocalPhoto(id);
+      if (photoUrl) await deleteDetectionCloudPhotoQuietly(photoUrl, photoFileId, user);
       handleFirestoreError(error, OperationType.CREATE, docPath);
     }
+    const firestoreMs = Math.round(performance.now() - fsStart);
+    onTimings?.({ profileMs, uploadMs, firestoreMs });
+
     return {
       id,
       ...payload,
+      photoUrl,
+      photoFileId,
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
       imageDataUrl: imageDataUrl ?? null,
@@ -255,28 +693,107 @@ export async function createDetectionRecord(params: {
   };
 }
 
+const NOTE_SAVE_TIMEOUT_MS = 12_000;
+
+export function clampUtf8Length(input: string, maxBytes: number): string {
+  if (!input) return '';
+  if (typeof TextEncoder === 'undefined') {
+    return input.slice(0, maxBytes);
+  }
+  const encoder = new TextEncoder();
+  if (encoder.encode(input).length <= maxBytes) return input;
+  let out = '';
+  let used = 0;
+  for (const ch of input) {
+    const size = encoder.encode(ch).length;
+    if (used + size > maxBytes) break;
+    out += ch;
+    used += size;
+  }
+  return out;
+}
+
+class FirestoreWriteTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'FirestoreWriteTimeoutError';
+  }
+}
+
+export async function withWriteTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(
+            new FirestoreWriteTimeoutError(
+              'Saving your note took too long. Check your connection and try again — your text is preserved.',
+            ),
+          );
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+export function isWriteTimeoutError(error: unknown): boolean {
+  return error instanceof FirestoreWriteTimeoutError;
+}
+
 export async function updateDetectionMeta(
   user: User | null,
   record: DetectionRecord,
   updates: { isSaved: boolean; userNotes?: string },
 ): Promise<DetectionRecord> {
-  const nextNotes =
+  const rawNextNotes =
     typeof updates.userNotes === 'string'
-      ? updates.userNotes.trim().slice(0, SCHEMA_LIMITS.userNotesMaxLength)
+      ? updates.userNotes.trim()
       : record.userNotes;
+  const nextNotes = clampUtf8Length(
+    rawNextNotes.slice(0, SCHEMA_LIMITS.userNotesMaxLength),
+    SCHEMA_LIMITS.userNotesMaxLength,
+  );
   const nowMs = Date.now();
 
+  // Skip no-op writes when neither bookmark state nor note text changed
+  if (updates.isSaved === record.isSaved && nextNotes === (record.userNotes || '')) {
+    return record;
+  }
+
   if (record.storageScope === 'cloud' && user && user.emailVerified) {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      throw new Error(
+        'You appear to be offline. Reconnect to save this note to your account — your text is still here.',
+      );
+    }
+
     const docPath = `users/${user.uid}/detections/${record.id}`;
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     try {
-      await updateDoc(doc(db, 'users', user.uid, 'detections', record.id), {
-        isSaved: updates.isSaved,
-        userNotes: nextNotes,
-        updatedAt: serverTimestamp(),
-      });
+      await withWriteTimeout(
+        updateDoc(doc(db, 'users', user.uid, 'detections', record.id), {
+          isSaved: updates.isSaved,
+          userNotes: nextNotes,
+          updatedAt: serverTimestamp(),
+        }),
+        NOTE_SAVE_TIMEOUT_MS,
+      );
     } catch (error) {
+      if (isWriteTimeoutError(error)) {
+        throw error;
+      }
       handleFirestoreError(error, OperationType.UPDATE, docPath);
     }
+    const durationMs = Math.round(
+      (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0,
+    );
+    console.info(
+      `[FAUNEXIS Perf] save-note scope=cloud recordId=${record.id} chars=${nextNotes.length} durationMs=${durationMs}`,
+    );
     return {
       ...record,
       isSaved: updates.isSaved,
@@ -285,6 +802,7 @@ export async function updateDetectionMeta(
     };
   }
 
+  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const updated: DetectionRecord = {
     ...record,
     isSaved: updates.isSaved,
@@ -292,6 +810,12 @@ export async function updateDetectionMeta(
     updatedAtMs: nowMs,
   };
   await saveGuestRecord(updated);
+  const durationMs = Math.round(
+    (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0,
+  );
+  console.info(
+    `[FAUNEXIS Perf] save-note scope=local recordId=${record.id} chars=${nextNotes.length} durationMs=${durationMs}`,
+  );
   return updated;
 }
 
@@ -306,6 +830,7 @@ export async function removeDetectionRecord(
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, docPath);
     }
+    void deleteDetectionCloudPhotoQuietly(record.photoUrl, record.photoFileId, user);
   } else {
     await deleteGuestRecord(record.id);
   }
@@ -319,15 +844,20 @@ export async function clearAllDetectionHistory(
   if (user && user.emailVerified) {
     const colPath = `users/${user.uid}/detections`;
     try {
-      const cloudIds = records.filter((r) => r.storageScope === 'cloud').map((r) => r.id);
+      const cloudRecords = records.filter((r) => r.storageScope === 'cloud');
       const chunkSize = 400;
-      for (let i = 0; i < cloudIds.length; i += chunkSize) {
+      for (let i = 0; i < cloudRecords.length; i += chunkSize) {
         const batch = writeBatch(db);
-        const slice = cloudIds.slice(i, i + chunkSize);
-        for (const id of slice) {
-          batch.delete(doc(db, 'users', user.uid, 'detections', id));
+        const slice = cloudRecords.slice(i, i + chunkSize);
+        for (const rec of slice) {
+          batch.delete(doc(db, 'users', user.uid, 'detections', rec.id));
         }
         await batch.commit();
+      }
+      for (const rec of cloudRecords) {
+        if (rec.photoUrl && rec.photoFileId) {
+          void deleteDetectionCloudPhotoQuietly(rec.photoUrl, rec.photoFileId, user);
+        }
       }
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, colPath);
@@ -374,7 +904,8 @@ function diagnoseDetectionForRules(
   const nullableStr = (v: unknown, max: number) => v === null || (typeof v === 'string' && cpLen(v) <= max);
   if (!idRe.test(uid) || uid.length > 128) return 'badUid';
   if (!idRe.test(docId) || docId.length > 128) return 'badDocId';
-  if (Object.keys(payload).length !== 12) return `keys:${Object.keys(payload).length}`;
+  const keyCount = Object.keys(payload).length;
+  if (keyCount < 12 || keyCount > 14) return `keys:${keyCount}`;
   if (payload.ownerId !== uid) return 'ownerMismatch';
   if (!validStatuses.has(payload.status)) return 'status';
   if (!nonEmpty(payload.summaryMessage, 240)) return 'summaryMsg';
@@ -496,12 +1027,29 @@ async function runGuestSync(user: User): Promise<SyncGuestResult> {
       ),
     };
     let targetId = candidateId;
+    const localPhoto = await getLocalPhoto(rec.id);
+    const localDataUrl = localPhoto?.imageDataUrl || localPhoto?.thumbnailDataUrl || null;
     const writePayload = async (docId: string) => {
-      await setDoc(doc(db, 'users', user.uid, 'detections', docId), {
-        ...payload,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      let photoUrl: string | null = null;
+      let photoFileId: string | null = null;
+      if (localDataUrl) {
+        const uploadOutcome = await uploadDetectionPhoto(user, docId, localDataUrl);
+        if (uploadOutcome.uploaded && uploadOutcome.photoUrl && uploadOutcome.photoFileId) {
+          photoUrl = uploadOutcome.photoUrl;
+          photoFileId = uploadOutcome.photoFileId;
+        }
+      }
+      try {
+        await setDoc(doc(db, 'users', user.uid, 'detections', docId), {
+          ...payload,
+          ...(photoUrl ? { photoUrl, photoFileId } : {}),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        if (photoUrl) await deleteDetectionCloudPhotoQuietly(photoUrl, photoFileId, user);
+        throw err;
+      }
     };
 
     let profileServer: string | null = null;

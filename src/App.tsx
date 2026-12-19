@@ -9,7 +9,11 @@ import {
   analyzeAnimalImage,
   AnalysisRequestError,
   clearClientAnalysisCaches,
+  fetchSpeciesDetails,
+  isAnimalDetailsPopulated,
   lookupCachedAnimalAnalysis,
+  makeSpeciesDetailsKey,
+  updateCachedAnimalAnalysis,
 } from './lib/api';
 import {
   ADMIN_BOOTSTRAP_EMAIL,
@@ -22,6 +26,7 @@ import {
 import { ensureImageHash, type PreparedImage } from './lib/imageUtils';
 import { loadLocalPreferences } from './lib/localStore';
 import {
+  attachPreuploadedPhotoToRecord,
   clearAllDetectionHistory,
   createDetectionRecord,
   ensureUserProfile,
@@ -31,6 +36,7 @@ import {
   saveUserPreferences,
   syncGuestRecordsToCloud,
   updateDetectionMeta,
+  uploadDetectionPhoto,
 } from './lib/recordsService';
 import { deriveRecordSummary, generateSafeId } from './lib/schemaLimits';
 import { checkIsAdmin, listMySightings } from './lib/sightingsService';
@@ -93,6 +99,10 @@ function FaunexisApp() {
   const [notice, setNotice] = useState<string | null>(null);
   const isOnline = useOnlineStatus();
   const wasOnlineRef = useRef(isOnline);
+  const mySightingsReqIdRef = useRef(0);
+  const lastSightingsRefreshRef = useRef(0);
+  const historyReqIdRef = useRef(0);
+  const lastHistoryRefreshRef = useRef(0);
 
   const [pendingImage, setPendingImage] = useState<PreparedImage | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
@@ -106,8 +116,17 @@ function FaunexisApp() {
     analysis?: AnalysisResponse;
     image?: PreparedImage | null;
     meta?: AnalysisMeta | null;
+    imageHash?: string;
   } | null>(null);
   const [savingResult, setSavingResult] = useState(false);
+  const [detailsLoading, setDetailsLoading] = useState(false);
+  const [detailsError, setDetailsError] = useState<string | null>(null);
+  const detailsAbortRef = useRef<AbortController | null>(null);
+  const activeRunIdRef = useRef(0);
+  const pendingNotesByRecordRef = useRef<Map<string, string>>(new Map());
+  const backgroundCreateByIdRef = useRef<Map<string, Promise<DetectionRecord | null>>>(new Map());
+  const persistedDraftIdsRef = useRef<Set<string>>(new Set());
+  const noteSaveLockRef = useRef<Set<string>>(new Set());
 
   const dismissSplash = useCallback(() => {
     setShowSplash(false);
@@ -189,25 +208,35 @@ function FaunexisApp() {
             );
           }
           setLoadingSightings(true);
+          const myReqId = ++mySightingsReqIdRef.current;
           const [adminFlag, sightings] = await Promise.all([
             checkIsAdmin(currentUser),
             listMySightings(currentUser).catch((err) => {
               console.warn('Could not load submitted sightings:', err);
-              return [] as SightingReport[];
+              return null;
             }),
           ]);
           if (!active) return;
           setIsAdmin(adminFlag);
-          setMySightings(sightings);
-          setLoadingSightings(false);
+          if (myReqId === mySightingsReqIdRef.current && sightings !== null) {
+            lastSightingsRefreshRef.current = Date.now();
+            setMySightings(sightings);
+          }
+          if (myReqId === mySightingsReqIdRef.current) {
+            setLoadingSightings(false);
+          }
         } else {
+          mySightingsReqIdRef.current += 1;
+          lastSightingsRefreshRef.current = 0;
           setIsAdmin(false);
           setMySightings([]);
           setLoadingSightings(false);
         }
+        const histReqId = ++historyReqIdRef.current;
         const loaded = await loadDetectionHistory(currentUser);
         const remaining = await getPendingGuestRecordCount();
-        if (!active) return;
+        if (!active || histReqId !== historyReqIdRef.current) return;
+        lastHistoryRefreshRef.current = Date.now();
         setRecords(loaded);
         setPendingLocalCount(remaining);
       } catch (err) {
@@ -247,6 +276,81 @@ function FaunexisApp() {
     };
   }, [authReady, uid, emailVerified, hydrateTick]);
 
+  const refreshMySightings = useCallback(
+    async (force = false) => {
+      const currentUser =
+        uid && emailVerified && auth.currentUser?.uid === uid ? auth.currentUser : null;
+      if (!currentUser) return;
+      const now = Date.now();
+      if (!force && now - lastSightingsRefreshRef.current < 10_000) return;
+      lastSightingsRefreshRef.current = now;
+      const reqId = ++mySightingsReqIdRef.current;
+      setLoadingSightings(true);
+      try {
+        const list = await listMySightings(currentUser);
+        if (reqId !== mySightingsReqIdRef.current) return;
+        setMySightings(list);
+      } catch (err) {
+        if (reqId !== mySightingsReqIdRef.current) return;
+        if (isFirestoreOfflineError(err)) setCloudOffline(true);
+        console.warn('Could not refresh submitted sightings:', err);
+      } finally {
+        if (reqId === mySightingsReqIdRef.current) {
+          setLoadingSightings(false);
+        }
+      }
+    },
+    [uid, emailVerified],
+  );
+
+  const refreshDetectionHistory = useCallback(
+    async (force = false) => {
+      const currentUser =
+        uid && emailVerified && auth.currentUser?.uid === uid ? auth.currentUser : null;
+      if (!currentUser) return;
+      const now = Date.now();
+      if (!force && now - lastHistoryRefreshRef.current < 10_000) return;
+      lastHistoryRefreshRef.current = now;
+      const reqId = ++historyReqIdRef.current;
+      setLoadingHistory(true);
+      try {
+        const loaded = await loadDetectionHistory(currentUser);
+        if (reqId !== historyReqIdRef.current) return;
+        setRecords(loaded);
+        setActiveResult((prev) => {
+          if (!prev || !prev.isPersisted) return prev;
+          const fresh = loaded.find((r) => r.id === prev.record.id);
+          return fresh ? { ...prev, record: fresh } : prev;
+        });
+      } catch (err) {
+        if (reqId !== historyReqIdRef.current) return;
+        if (isFirestoreOfflineError(err)) setCloudOffline(true);
+        console.warn('Could not refresh detection history:', err);
+      } finally {
+        if (reqId === historyReqIdRef.current) {
+          setLoadingHistory(false);
+        }
+      }
+    },
+    [uid, emailVerified],
+  );
+
+  // Keep detection history fresh when returning to the app on another device or tab
+  useEffect(() => {
+    if (!uid || !emailVerified) return;
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && (screen === 'home' || screen === 'history')) {
+        void refreshDetectionHistory(false);
+      }
+    };
+    window.addEventListener('focus', onVisible);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.removeEventListener('focus', onVisible);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [uid, emailVerified, screen, refreshDetectionHistory]);
+
   const handleSyncNow = async () => {
     const currentUser = auth.currentUser;
     if (!currentUser || !currentUser.emailVerified) return;
@@ -279,9 +383,12 @@ function FaunexisApp() {
       if (next !== 'history') {
         setHistoryCategory('All');
       }
+      if ((next === 'history' || next === 'home') && uid && emailVerified) {
+        void refreshDetectionHistory(false);
+      }
       window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
     },
-    [screen],
+    [screen, uid, emailVerified, refreshDetectionHistory],
   );
 
   const openSightingsTab = useCallback(
@@ -294,6 +401,7 @@ function FaunexisApp() {
   );
 
   const handleSignIn = async () => {
+    if (authBusy) return;
     setAuthBusy(true);
     setNotice(null);
     try {
@@ -305,10 +413,14 @@ function FaunexisApp() {
       }
       if (code === 'auth/unauthorized-domain') {
         setNotice(
-          `Google sign-in is blocked on this domain (${window.location.hostname}). Add it under Firebase Console > Authentication > Settings > Authorized domains.`,
+          `Google sign-in is not authorized for this domain (${window.location.hostname}). Please add it in your authentication settings and try again.`,
         );
       } else if (code === 'auth/popup-blocked') {
         setNotice('Your browser blocked the Google sign-in popup. Allow popups for this site and try again.');
+      } else if (code === 'auth/network-request-failed') {
+        setNotice('Could not reach Google sign-in due to a network issue. Check your connection and try again.');
+      } else if (code === 'auth/operation-not-allowed') {
+        setNotice('Google sign-in is not currently enabled for this project.');
       } else {
         setNotice(`Could not complete Google sign-in${code ? ` (${code})` : ''}. Please try again.`);
       }
@@ -322,6 +434,10 @@ function FaunexisApp() {
     setNotice(null);
     try {
       await signOut(auth);
+      activeRunIdRef.current += 1;
+      detailsAbortRef.current?.abort();
+      setDetailsLoading(false);
+      setDetailsError(null);
       setActiveResult(null);
       if (screen === 'results') setScreen('home');
     } catch {
@@ -345,10 +461,11 @@ function FaunexisApp() {
     source: DetectionSource,
     image: PreparedImage,
     meta: AnalysisMeta,
-  ) => {
+    options?: { draftId?: string; imageHash?: string },
+  ): DetectionRecord => {
     const nowMs = Date.now();
     const draft: DetectionRecord = {
-      id: generateSafeId('draft'),
+      id: options?.draftId || generateSafeId('draft'),
       ...deriveRecordSummary(analysis, source, 'local', false, false),
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
@@ -356,10 +473,105 @@ function FaunexisApp() {
       thumbnailDataUrl: image.thumbnailDataUrl,
       storageScope: 'local',
     };
-    setActiveResult({ record: draft, isPersisted: false, analysis, image, meta });
+    setActiveResult({
+      record: draft,
+      isPersisted: false,
+      analysis,
+      image,
+      meta,
+      imageHash: options?.imageHash,
+    });
     setPreviousScreen(source === 'camera' ? 'home' : 'upload');
     setScreen('results');
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+    return draft;
+  };
+
+  const mergeSpeciesDetailsIntoAnalysis = (
+    analysis: AnalysisResponse,
+    detailsByKey: Record<
+      string,
+      {
+        naturalHabitat: string;
+        geographicDistribution: string;
+        diet: string;
+        behaviour?: string;
+        generalCharacteristics: string;
+        interestingFacts: string[];
+        generalThreats?: string[];
+        protectionNotes?: string;
+      }
+    >,
+  ): AnalysisResponse => ({
+    ...analysis,
+    animals: analysis.animals.map((animal) => {
+      const key = makeSpeciesDetailsKey(
+        animal.scientificName,
+        animal.commonName,
+        animal.biologicalCategory,
+      );
+      const entry = detailsByKey[key];
+      if (!entry) return animal;
+      return {
+        ...animal,
+        additionalInfo: {
+          ...animal.additionalInfo,
+          naturalHabitat: entry.naturalHabitat,
+          geographicDistribution: entry.geographicDistribution,
+          diet: entry.diet,
+          ...(entry.behaviour ? { behaviour: entry.behaviour } : {}),
+          generalCharacteristics: entry.generalCharacteristics,
+          interestingFacts: entry.interestingFacts,
+          ...(entry.generalThreats && entry.generalThreats.length > 0
+            ? { generalThreats: entry.generalThreats }
+            : {}),
+          ...(entry.protectionNotes ? { protectionNotes: entry.protectionNotes } : {}),
+        },
+      };
+    }),
+  });
+
+  const handleRetryDetails = async () => {
+    if (!activeResult?.analysis) return;
+    detailsAbortRef.current?.abort();
+    const controller = new AbortController();
+    detailsAbortRef.current = controller;
+    const runId = activeRunIdRef.current;
+    const targetRecordId = activeResult.record.id;
+    const baseAnalysis = activeResult.analysis;
+    const metaModel = activeResult.meta?.model || 'gemini-helium';
+    const hash = activeResult.imageHash;
+
+    setDetailsLoading(true);
+    setDetailsError(null);
+    try {
+      const res = await fetchSpeciesDetails(baseAnalysis.animals, controller.signal);
+      if (controller.signal.aborted || activeRunIdRef.current !== runId) return;
+      const merged = mergeSpeciesDetailsIntoAnalysis(baseAnalysis, res.detailsByKey);
+      if (hash) {
+        updateCachedAnimalAnalysis(hash, merged, metaModel);
+      }
+      setActiveResult((prev) => {
+        if (!prev || prev.record.id !== targetRecordId) return prev;
+        return {
+          ...prev,
+          analysis: merged,
+          record: {
+            ...prev.record,
+            animals: merged.animals,
+          },
+        };
+      });
+    } catch (err) {
+      if (controller.signal.aborted || activeRunIdRef.current !== runId) return;
+      setDetailsError(
+        err instanceof Error ? err.message : 'Could not load species habitat and biology details.',
+      );
+    } finally {
+      if (activeRunIdRef.current === runId) {
+        setDetailsLoading(false);
+      }
+    }
   };
 
   const runImageAnalysis = async (
@@ -445,38 +657,83 @@ function FaunexisApp() {
         const cached = await lookupCachedAnimalAnalysis(imageHash);
         if (controller.signal.aborted) return;
         if (cached) {
+          const runId = activeRunIdRef.current + 1;
+          activeRunIdRef.current = runId;
+          detailsAbortRef.current?.abort();
+          setDetailsLoading(false);
+          setDetailsError(null);
+          setAnalyzing(false);
+          setAnalysisStage(null);
           const { analysis, meta } = cached;
+          const plannedRecordId = generateSafeId('det');
+          const cachedMeta: AnalysisMeta = {
+            ...meta,
+            timings: {
+              ...meta.timings,
+              preprocessMs: image.preprocessMs,
+            },
+          };
+          openDraftResult(analysis, source, image, cachedMeta, {
+            draftId: plannedRecordId,
+            imageHash,
+          });
           if (preferences.autoSaveHistory) {
-            try {
-              const saved = await createDetectionRecord({
-                user: user && user.emailVerified ? user : null,
-                analysis,
-                source,
-                imageDataUrl: image.dataUrl,
-                thumbnailDataUrl: image.thumbnailDataUrl,
-                savePhotoLocally: preferences.savePhotosLocally,
-                isSaved: false,
-              });
-              setRecords((prev) => [saved, ...prev]);
-              setActiveResult({ record: saved, isPersisted: true, analysis, image, meta });
-              if (saved.storageScope === 'local') {
-                setPendingLocalCount((c) => c + 1);
+            const verifiedUser = user && user.emailVerified ? user : null;
+            const persistPromise = (async (): Promise<DetectionRecord | null> => {
+              try {
+                if (persistedDraftIdsRef.current.has(plannedRecordId)) {
+                  persistedDraftIdsRef.current.delete(plannedRecordId);
+                  return null;
+                }
+                const saved = await createDetectionRecord({
+                  user: verifiedUser,
+                  analysis,
+                  source,
+                  recordId: plannedRecordId,
+                  imageDataUrl: image.dataUrl,
+                  thumbnailDataUrl: image.thumbnailDataUrl,
+                  savePhotoLocally: preferences.savePhotosLocally,
+                  isSaved: false,
+                  userNotes: pendingNotesByRecordRef.current.get(plannedRecordId) ?? '',
+                  onPhotoUploadError: (msg) =>
+                    setNotice(`Record saved, but the photo could not be uploaded to cloud storage: ${msg}`),
+                });
+                setRecords((prev) => [saved, ...prev.filter((r) => r.id !== saved.id)]);
+                if (saved.storageScope === 'local') {
+                  setPendingLocalCount((c) => c + 1);
+                }
+                if (activeRunIdRef.current === runId) {
+                  setActiveResult((prev) => {
+                    if (!prev || prev.record.id !== plannedRecordId) return prev;
+                    const latestNote = pendingNotesByRecordRef.current.get(plannedRecordId);
+                    return {
+                      ...prev,
+                      record: {
+                        ...saved,
+                        userNotes:
+                          latestNote !== undefined && latestNote.length > 0
+                            ? latestNote
+                            : saved.userNotes || prev.record.userNotes,
+                      },
+                      isPersisted: true,
+                    };
+                  });
+                }
+                return saved;
+              } catch {
+                return null;
+              } finally {
+                backgroundCreateByIdRef.current.delete(plannedRecordId);
               }
-            } catch {
-              openDraftResult(analysis, source, image, meta);
-              return;
-            }
-            setPreviousScreen(source === 'camera' ? 'home' : 'upload');
-            setScreen('results');
-            window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
-          } else {
-            openDraftResult(analysis, source, image, meta);
+            })();
+            backgroundCreateByIdRef.current.set(plannedRecordId, persistPromise);
           }
           return;
         }
       }
 
-      const { analysis, meta } = await analyzeAnimalImage(
+      const runStartMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const { analysis: primaryAnalysis, meta } = await analyzeAnimalImage(
         {
           imageBase64: image.base64,
           mimeType: image.mimeType,
@@ -488,42 +745,276 @@ function FaunexisApp() {
       );
       if (controller.signal.aborted) return;
 
-      if (preferences.autoSaveHistory) {
-        try {
-          const saved = await createDetectionRecord({
-            user: user && user.emailVerified ? user : null,
-            analysis,
-            source,
-            imageDataUrl: image.dataUrl,
-            thumbnailDataUrl: image.thumbnailDataUrl,
-            savePhotoLocally: preferences.savePhotosLocally,
-            isSaved: false,
-          });
-          setRecords((prev) => [saved, ...prev]);
-          setActiveResult({ record: saved, isPersisted: true, analysis, image, meta });
-          if (saved.storageScope === 'local') {
-            setPendingLocalCount((c) => c + 1);
-          }
-        } catch (err) {
-          setNotice(`${formatFirestoreUserError(err)} Saved locally on this device so it is not lost.`);
-          const localFallback = await createDetectionRecord({
-            user: null,
-            analysis,
-            source,
-            imageDataUrl: image.dataUrl,
-            thumbnailDataUrl: image.thumbnailDataUrl,
-            savePhotoLocally: preferences.savePhotosLocally,
-            isSaved: false,
-          });
-          setRecords((prev) => [localFallback, ...prev]);
-          setPendingLocalCount((c) => c + 1);
-          setActiveResult({ record: localFallback, isPersisted: true, analysis, image, meta });
+      const totalToPrimaryMs = Math.round(
+        (typeof performance !== 'undefined' ? performance.now() : Date.now()) - runStartMs,
+      );
+      const needsDetails = primaryAnalysis.animals.some((a) => !isAnimalDetailsPopulated(a));
+      const plannedRecordId = generateSafeId('det');
+      const runId = activeRunIdRef.current + 1;
+      activeRunIdRef.current = runId;
+
+      // Immediately display the primary identification result so the user never waits on background work
+      detailsAbortRef.current?.abort();
+      const detailsController = new AbortController();
+      detailsAbortRef.current = detailsController;
+      setDetailsLoading(needsDetails);
+      setDetailsError(null);
+      setAnalyzing(false);
+      setAnalysisStage(null);
+
+      const enrichedMeta: AnalysisMeta = {
+        ...meta,
+        timings: {
+          ...meta.timings,
+          preprocessMs: image.preprocessMs,
+        },
+      };
+      openDraftResult(primaryAnalysis, source, image, enrichedMeta, {
+        draftId: plannedRecordId,
+        imageHash,
+      });
+
+      // Run supplementary species details + ImageKit upload in parallel without blocking primary display
+      const verifiedUser = user && user.emailVerified ? user : null;
+      const shouldAutoSave = preferences.autoSaveHistory;
+
+      const detailsPromise = needsDetails
+        ? fetchSpeciesDetails(primaryAnalysis.animals, detailsController.signal)
+        : Promise.resolve({ detailsByKey: {}, durationMs: 0, cached: true });
+
+      let uploadMs = 0;
+      const uploadPromise =
+        shouldAutoSave && verifiedUser
+          ? (async () => {
+              const uStart = performance.now();
+              const outcome = await uploadDetectionPhoto(
+                verifiedUser,
+                plannedRecordId,
+                image.dataUrl,
+              );
+              uploadMs = Math.round(performance.now() - uStart);
+              return outcome;
+            })()
+          : Promise.resolve(null);
+
+      const [detailsSettled, uploadSettled] = await Promise.allSettled([
+        detailsPromise,
+        uploadPromise,
+      ]);
+
+      let finalAnalysis = primaryAnalysis;
+      let detailsDurationMs = 0;
+      if (detailsSettled.status === 'fulfilled') {
+        detailsDurationMs = detailsSettled.value.durationMs;
+        if (needsDetails && Object.keys(detailsSettled.value.detailsByKey).length > 0) {
+          finalAnalysis = mergeSpeciesDetailsIntoAnalysis(
+            primaryAnalysis,
+            detailsSettled.value.detailsByKey,
+          );
+          updateCachedAnimalAnalysis(imageHash, finalAnalysis, meta.model || 'gemini-helium');
         }
-        setPreviousScreen(source === 'camera' ? 'home' : 'upload');
-        setScreen('results');
-        window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+        if (activeRunIdRef.current === runId) {
+          setDetailsLoading(false);
+          setDetailsError(null);
+          setActiveResult((prev) =>
+            prev && prev.record.id === plannedRecordId
+              ? {
+                  ...prev,
+                  analysis: finalAnalysis,
+                  record: {
+                    ...prev.record,
+                    animals: finalAnalysis.animals,
+                  },
+                  meta: {
+                    ...enrichedMeta,
+                    timings: {
+                      ...enrichedMeta.timings,
+                      detailsMs: detailsDurationMs,
+                      uploadMs,
+                    },
+                  },
+                }
+              : prev,
+          );
+        }
       } else {
-        openDraftResult(analysis, source, image, meta);
+        if (!detailsController.signal.aborted && activeRunIdRef.current === runId) {
+          setDetailsLoading(false);
+          setDetailsError(
+            detailsSettled.reason instanceof Error
+              ? detailsSettled.reason.message
+              : 'Could not load habitat and biology details right now.',
+          );
+        }
+      }
+
+      if (shouldAutoSave) {
+        let preuploadedPhoto: { photoUrl: string; photoFileId: string } | null = null;
+        if (uploadSettled.status === 'fulfilled' && uploadSettled.value) {
+          const outcome = uploadSettled.value;
+          if (outcome.uploaded && outcome.photoUrl && outcome.photoFileId) {
+            preuploadedPhoto = {
+              photoUrl: outcome.photoUrl,
+              photoFileId: outcome.photoFileId,
+            };
+          } else if (outcome.error) {
+            setNotice(
+              `Record saved, but the photo could not be uploaded to cloud storage: ${outcome.error.message}`,
+            );
+          }
+        } else if (uploadSettled.status === 'rejected') {
+          const msg =
+            uploadSettled.reason instanceof Error
+              ? uploadSettled.reason.message
+              : 'Photo upload failed.';
+          setNotice(`Record saved, but the photo could not be uploaded to cloud storage: ${msg}`);
+        }
+
+        let firestoreMs = 0;
+        let profileMs = 0;
+        const persistTimings = (t: { profileMs: number; uploadMs: number; firestoreMs: number }) => {
+          profileMs = t.profileMs;
+          firestoreMs = t.firestoreMs;
+        };
+
+        const existingCreate = backgroundCreateByIdRef.current.get(plannedRecordId);
+        if (existingCreate) {
+          await existingCreate;
+        }
+
+        if (persistedDraftIdsRef.current.has(plannedRecordId)) {
+          persistedDraftIdsRef.current.delete(plannedRecordId);
+          if (verifiedUser && preuploadedPhoto) {
+            try {
+              await attachPreuploadedPhotoToRecord(verifiedUser, plannedRecordId, preuploadedPhoto);
+              const updatedAtMs = Date.now();
+              setRecords((prev) =>
+                prev.map((r) =>
+                  r.id === plannedRecordId
+                    ? {
+                        ...r,
+                        photoUrl: preuploadedPhoto.photoUrl,
+                        photoFileId: preuploadedPhoto.photoFileId,
+                        updatedAtMs,
+                      }
+                    : r,
+                ),
+              );
+              if (activeRunIdRef.current === runId) {
+                setActiveResult((prev) =>
+                  prev && prev.record.id === plannedRecordId
+                    ? {
+                        ...prev,
+                        record: {
+                          ...prev.record,
+                          photoUrl: preuploadedPhoto.photoUrl,
+                          photoFileId: preuploadedPhoto.photoFileId,
+                          updatedAtMs,
+                        },
+                      }
+                    : prev,
+                );
+              }
+            } catch (attachErr) {
+              setNotice(
+                `Record saved, but the photo could not be uploaded to cloud storage: ${formatFirestoreUserError(attachErr)}`,
+              );
+            }
+          }
+        } else {
+          const pendingNoteAtSave = pendingNotesByRecordRef.current.get(plannedRecordId) ?? '';
+          const persistPromise = (async (): Promise<DetectionRecord | null> => {
+            try {
+              const saved = await createDetectionRecord({
+                user: verifiedUser,
+                analysis: finalAnalysis,
+                source,
+                recordId: plannedRecordId,
+                imageDataUrl: image.dataUrl,
+                thumbnailDataUrl: image.thumbnailDataUrl,
+                savePhotoLocally: preferences.savePhotosLocally,
+                isSaved: false,
+                userNotes: pendingNoteAtSave,
+                preuploadedPhoto,
+                skipAutoUpload: Boolean(verifiedUser),
+                onTimings: persistTimings,
+              });
+              setRecords((prev) => [saved, ...prev.filter((r) => r.id !== saved.id)]);
+              if (saved.storageScope === 'local') {
+                setPendingLocalCount((c) => c + 1);
+              }
+              if (activeRunIdRef.current === runId) {
+                setActiveResult((prev) => {
+                  if (!prev || prev.record.id !== plannedRecordId) return prev;
+                  const latestNote = pendingNotesByRecordRef.current.get(plannedRecordId);
+                  return {
+                    ...prev,
+                    record: {
+                      ...saved,
+                      userNotes:
+                        latestNote !== undefined && latestNote.length > 0
+                          ? latestNote
+                          : saved.userNotes || prev.record.userNotes,
+                    },
+                    isPersisted: true,
+                    analysis: finalAnalysis,
+                    meta: {
+                      ...enrichedMeta,
+                      timings: {
+                        ...enrichedMeta.timings,
+                        detailsMs: detailsDurationMs,
+                        uploadMs,
+                        firestoreMs,
+                      },
+                    },
+                  };
+                });
+              }
+              return saved;
+            } catch (err) {
+              setNotice(`${formatFirestoreUserError(err)} Saved locally on this device so it is not lost.`);
+              const localFallback = await createDetectionRecord({
+                user: null,
+                analysis: finalAnalysis,
+                source,
+                recordId: plannedRecordId,
+                imageDataUrl: image.dataUrl,
+                thumbnailDataUrl: image.thumbnailDataUrl,
+                savePhotoLocally: preferences.savePhotosLocally,
+                isSaved: false,
+                userNotes: pendingNotesByRecordRef.current.get(plannedRecordId) ?? pendingNoteAtSave,
+              });
+              setRecords((prev) => [localFallback, ...prev.filter((r) => r.id !== localFallback.id)]);
+              setPendingLocalCount((c) => c + 1);
+              if (activeRunIdRef.current === runId) {
+                setActiveResult((prev) =>
+                  prev && prev.record.id === plannedRecordId
+                    ? { ...prev, record: localFallback, isPersisted: true, analysis: finalAnalysis }
+                    : prev,
+                );
+              }
+              return localFallback;
+            } finally {
+              backgroundCreateByIdRef.current.delete(plannedRecordId);
+            }
+          })();
+          backgroundCreateByIdRef.current.set(plannedRecordId, persistPromise);
+          await persistPromise;
+        }
+
+        const totalCompleteMs = Math.round(
+          (typeof performance !== 'undefined' ? performance.now() : Date.now()) - runStartMs,
+        );
+        console.info(
+          `[FAUNEXIS Perf] complete preprocessMs=${image.preprocessMs ?? 'n/a'} primaryGeminiMs=${meta.timings?.geminiMs ?? 'n/a'} totalToPrimaryMs=${totalToPrimaryMs} detailsMs=${detailsDurationMs} uploadMs=${uploadMs} profileMs=${profileMs} firestoreMs=${firestoreMs} totalCompleteMs=${totalCompleteMs}`,
+        );
+      } else {
+        const totalCompleteMs = Math.round(
+          (typeof performance !== 'undefined' ? performance.now() : Date.now()) - runStartMs,
+        );
+        console.info(
+          `[FAUNEXIS Perf] complete (unsaved draft) preprocessMs=${image.preprocessMs ?? 'n/a'} primaryGeminiMs=${meta.timings?.geminiMs ?? 'n/a'} totalToPrimaryMs=${totalToPrimaryMs} detailsMs=${detailsDurationMs} totalCompleteMs=${totalCompleteMs}`,
+        );
       }
     } catch (err) {
       if (controller.signal.aborted) return;
@@ -588,43 +1079,73 @@ function FaunexisApp() {
     userNotes: string,
   ): Promise<DetectionRecord | null> => {
     if (!activeResult || activeResult.isPersisted || !activeResult.analysis) return null;
-    const saved = await createDetectionRecord({
-      user: user && user.emailVerified ? user : null,
+
+    // Never block a text-note or bookmark save on a slow ImageKit photo upload
+    const verifiedUser = user && user.emailVerified ? user : null;
+    const reuseId = record.id.startsWith('det_') ? record.id : undefined;
+    const createPromise = createDetectionRecord({
+      user: verifiedUser,
       analysis: activeResult.analysis,
       source: record.source,
+      recordId: reuseId,
       imageDataUrl: activeResult.image?.dataUrl ?? record.imageDataUrl,
       thumbnailDataUrl: activeResult.image?.thumbnailDataUrl ?? record.thumbnailDataUrl,
       savePhotoLocally: preferences.savePhotosLocally,
       isSaved,
       userNotes,
+      skipAutoUpload: Boolean(verifiedUser),
     });
-    setRecords((prev) => [saved, ...prev]);
-    setActiveResult({
-      record: saved,
-      isPersisted: true,
-      analysis: activeResult.analysis,
-      image: activeResult.image,
-      meta: activeResult.meta,
-    });
-    return saved;
+    if (reuseId) {
+      backgroundCreateByIdRef.current.set(reuseId, createPromise);
+    }
+    try {
+      const saved = await createPromise;
+      persistedDraftIdsRef.current.add(saved.id);
+      setRecords((prev) => [saved, ...prev.filter((r) => r.id !== saved.id)]);
+      if (saved.storageScope === 'local') {
+        setPendingLocalCount((c) => c + 1);
+      }
+      setActiveResult((prev) => {
+        if (!prev || prev.record.id !== record.id) return prev;
+        return {
+          ...prev,
+          record: saved,
+          isPersisted: true,
+          analysis: prev.analysis,
+          image: prev.image,
+          meta: prev.meta,
+        };
+      });
+      return saved;
+    } finally {
+      if (reuseId) {
+        backgroundCreateByIdRef.current.delete(reuseId);
+      }
+    }
   };
 
   const handleToggleSaveResult = async (record: DetectionRecord, userNotes: string) => {
     setSavingResult(true);
     setNotice(null);
     try {
-      if (activeResult && !activeResult.isPersisted) {
-        await persistDraftIfNeeded(record, true, userNotes);
+      const pendingCreate = backgroundCreateByIdRef.current.get(record.id);
+      const targetRecord = pendingCreate ? (await pendingCreate) ?? record : record;
+      if (!pendingCreate && activeResult && !activeResult.isPersisted) {
+        await persistDraftIfNeeded(targetRecord, true, userNotes);
         return;
       }
-      const updated = await updateDetectionMeta(user && user.emailVerified ? user : null, record, {
-        isSaved: !record.isSaved,
-        userNotes,
-      });
+      const updated = await updateDetectionMeta(
+        user && user.emailVerified ? user : null,
+        targetRecord,
+        {
+          isSaved: !targetRecord.isSaved,
+          userNotes,
+        },
+      );
       setRecords((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
-      if (activeResult?.record.id === updated.id) {
-        setActiveResult({ ...activeResult, record: updated });
-      }
+      setActiveResult((prev) =>
+        prev && prev.record.id === updated.id ? { ...prev, record: updated, isPersisted: true } : prev,
+      );
     } catch (err) {
       setNotice(formatFirestoreUserError(err));
     } finally {
@@ -632,26 +1153,77 @@ function FaunexisApp() {
     }
   };
 
-  const handleSaveNotes = async (record: DetectionRecord, userNotes: string) => {
-    setSavingResult(true);
+  const handleSaveNotes = async (
+    record: DetectionRecord,
+    userNotes: string,
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const cleanNotes = userNotes.trim();
+    if (noteSaveLockRef.current.has(record.id)) {
+      return { ok: false, error: 'Already saving your note. Please wait a moment.' };
+    }
+    noteSaveLockRef.current.add(record.id);
     setNotice(null);
+
     try {
-      if (activeResult && !activeResult.isPersisted) {
-        await persistDraftIfNeeded(record, record.isSaved, userNotes);
-        return;
+      const verifiedUser = user && user.emailVerified ? user : null;
+      const inFlightCreate = backgroundCreateByIdRef.current.get(record.id);
+
+      // If this record is currently being saved in the background right after identification,
+      // wait briefly for that exact document (avoiding duplicate records/uploads) and update only the note.
+      if (inFlightCreate) {
+        pendingNotesByRecordRef.current.set(record.id, cleanNotes);
+        const created = await inFlightCreate;
+        if (created) {
+          if (created.userNotes === cleanNotes) {
+            pendingNotesByRecordRef.current.delete(record.id);
+            return { ok: true };
+          }
+          const updated = await updateDetectionMeta(verifiedUser, created, {
+            isSaved: created.isSaved,
+            userNotes: cleanNotes,
+          });
+          pendingNotesByRecordRef.current.delete(record.id);
+          setRecords((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+          setActiveResult((prev) =>
+            prev && prev.record.id === updated.id
+              ? { ...prev, record: updated, isPersisted: true }
+              : prev,
+          );
+          return { ok: true };
+        }
       }
-      const updated = await updateDetectionMeta(user && user.emailVerified ? user : null, record, {
+
+      // If the record is an unsaved draft (e.g., auto-save disabled or local fallback), save it without blocking on photo upload.
+      if (activeResult && activeResult.record.id === record.id && !activeResult.isPersisted) {
+        const saved = await persistDraftIfNeeded(record, record.isSaved, cleanNotes);
+        if (!saved) {
+          return { ok: false, error: 'Could not save this note right now. Please try again.' };
+        }
+        pendingNotesByRecordRef.current.delete(record.id);
+        return { ok: true };
+      }
+
+      // Normal fast path: single direct updateDoc on the existing Firestore record (~100–600 ms)
+      const updated = await updateDetectionMeta(verifiedUser, record, {
         isSaved: record.isSaved,
-        userNotes,
+        userNotes: cleanNotes,
       });
+      pendingNotesByRecordRef.current.delete(record.id);
       setRecords((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
-      if (activeResult?.record.id === updated.id) {
-        setActiveResult({ ...activeResult, record: updated });
-      }
+      setActiveResult((prev) =>
+        prev && prev.record.id === updated.id ? { ...prev, record: updated } : prev,
+      );
+      return { ok: true };
     } catch (err) {
-      setNotice(formatFirestoreUserError(err));
+      const msg =
+        err instanceof Error &&
+        (err.name === 'FirestoreWriteTimeoutError' ||
+          err.message.startsWith('You appear to be offline.'))
+          ? err.message
+          : formatFirestoreUserError(err);
+      return { ok: false, error: msg };
     } finally {
-      setSavingResult(false);
+      noteSaveLockRef.current.delete(record.id);
     }
   };
 
@@ -716,6 +1288,10 @@ function FaunexisApp() {
   };
 
   const handleOpenRecord = (record: DetectionRecord) => {
+    activeRunIdRef.current += 1;
+    detailsAbortRef.current?.abort();
+    setDetailsLoading(false);
+    setDetailsError(null);
     setActiveResult({ record, isPersisted: true });
     navigate('results');
   };
@@ -839,6 +1415,7 @@ function FaunexisApp() {
           <ResultsScreen
             record={activeResult.record}
             isPersisted={activeResult.isPersisted}
+            user={user}
             imageQualityNotes={activeResult.analysis?.imageQualityNotes}
             analysisMeta={activeResult.meta}
             preferences={preferences}
@@ -880,6 +1457,15 @@ function FaunexisApp() {
             onToggleSave={handleToggleSaveResult}
             onSaveNotes={handleSaveNotes}
             onDelete={handleDeleteRecord}
+            onRecordUpdated={(updated) => {
+              setRecords((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+              setActiveResult((prev) =>
+                prev && prev.record.id === updated.id ? { ...prev, record: updated } : prev,
+              );
+            }}
+            detailsLoading={detailsLoading}
+            detailsError={detailsError}
+            onRetryDetails={() => void handleRetryDetails()}
           />
         )}
 
@@ -895,6 +1481,7 @@ function FaunexisApp() {
             onClearDraft={() => setSightingDraft(null)}
             onSignIn={() => void handleSignIn()}
             onMySightingsChange={setMySightings}
+            onRefreshMySightings={(force) => refreshMySightings(force)}
           />
         )}
 
@@ -913,6 +1500,9 @@ function FaunexisApp() {
             onDeleteRecord={handleDeleteRecord}
             onClearHistory={handleClearHistory}
             onGoToUpload={() => navigate('upload')}
+            onRefreshHistory={
+              user && user.emailVerified ? () => void refreshDetectionHistory(true) : undefined
+            }
           />
         )}
 
@@ -920,6 +1510,9 @@ function FaunexisApp() {
           <SettingsScreen
             user={user}
             authBusy={authBusy}
+            isAdmin={isAdmin}
+            isOnline={isOnline}
+            cloudOffline={cloudOffline}
             preferences={preferences}
             recordCount={records.length}
             pendingLocalCount={pendingLocalCount}

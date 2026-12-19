@@ -4,7 +4,9 @@ import type {
   AnalysisResponse,
   ConservationInfo,
   GeocodeSuggestion,
+  IdentifiedAnimal,
   LiveDetectionHint,
+  SpeciesDetailsEntry,
 } from '../types/faunexis';
 import {
   createInFlightDeduplicator,
@@ -66,13 +68,55 @@ export class AnalysisRequestError extends Error {
 }
 
 const CLIENT_CACHE_TTL_MS = 30 * 60 * 1000;
+const SPECIES_DETAILS_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const CLIENT_MIN_REQUEST_GAP_MS = 1500;
+const ANALYZE_CLIENT_TIMEOUT_MS = 38_000;
+const SPECIES_DETAILS_CLIENT_TIMEOUT_MS = 15_000;
 
 const clientMemoryCache = createTtlCache<{ analysis: AnalysisResponse; model: string }>(
   40,
   CLIENT_CACHE_TTL_MS,
 );
+const CONSERVATION_CACHE_TTL_MS = 30 * 60 * 1000;
+const speciesDetailsMemoryCache = createTtlCache<SpeciesDetailsEntry>(
+  200,
+  SPECIES_DETAILS_CACHE_TTL_MS,
+);
+const conservationMemoryCache = createTtlCache<ConservationInfo>(
+  100,
+  CONSERVATION_CACHE_TTL_MS,
+);
 const clientInFlight = createInFlightDeduplicator<AnalyzeAnimalResult>();
+const speciesDetailsInFlight = createInFlightDeduplicator<Record<string, SpeciesDetailsEntry>>();
+const conservationInFlight = createInFlightDeduplicator<ConservationInfo>();
+
+export function makeSpeciesDetailsKey(
+  scientificName?: string | null,
+  commonName?: string | null,
+  biologicalCategory?: string | null,
+): string {
+  return `${(scientificName || '').trim().toLowerCase()}|${(commonName || '').trim().toLowerCase()}|${(biologicalCategory || '').trim().toLowerCase()}`;
+}
+
+export function isAnimalDetailsPopulated(animal: IdentifiedAnimal): boolean {
+  if (animal.identificationStatus !== 'identified') return true;
+  const habitat = (animal.additionalInfo?.naturalHabitat || '').trim();
+  const diet = (animal.additionalInfo?.diet || '').trim();
+  const isDefaultPlaceholder =
+    habitat.startsWith('Not reliably determinable') &&
+    diet.startsWith('Not reliably determinable');
+  return !isDefaultPlaceholder && habitat.length > 0 && diet.length > 0;
+}
+
+export function updateCachedAnimalAnalysis(
+  imageHash: string,
+  analysis: AnalysisResponse,
+  model: string,
+): void {
+  if (!imageHash) return;
+  clientMemoryCache.set(imageHash, { analysis, model });
+  void saveCachedAnalysis(imageHash, analysis, model);
+}
 
 let cloudCooldownUntilMs = 0;
 let cloudCooldownCode: VisionErrorCode = 'QUOTA_EXHAUSTED';
@@ -99,6 +143,8 @@ export function getCloudCooldownState(): {
 
 export function clearClientAnalysisCaches(): void {
   clientMemoryCache.clear();
+  speciesDetailsMemoryCache.clear();
+  conservationMemoryCache.clear();
   cloudCooldownUntilMs = 0;
   cloudCooldownMessage = '';
 }
@@ -194,6 +240,28 @@ export async function analyzeAnimalImage(
   }
 
   const executeFetch = async (): Promise<AnalyzeAnimalResult> => {
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const timeoutController = new AbortController();
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      timeoutController.abort();
+    }, ANALYZE_CLIENT_TIMEOUT_MS);
+    const onCallerAbort = () => timeoutController.abort();
+    if (signal) {
+      if (signal.aborted) {
+        clearTimeout(timeoutId);
+        throw new AnalysisRequestError({
+          message: 'Analysis was cancelled.',
+          category: 'network',
+          code: 'CANCELLED',
+          canRetry: true,
+          fallbackRecommended: false,
+        });
+      }
+      signal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+
     let response: Response;
     try {
       response = await fetch('/api/analyze-image', {
@@ -204,9 +272,18 @@ export async function analyzeAnimalImage(
           mimeType: payload.mimeType,
           liveHints: payload.liveHints,
         }),
-        signal,
+        signal: timeoutController.signal,
       });
     } catch (err) {
+      if (timedOut) {
+        throw new AnalysisRequestError({
+          message: 'Identification timed out. Please try again or use a clearer, smaller image.',
+          category: 'network',
+          code: 'TIMEOUT',
+          canRetry: true,
+          fallbackRecommended: true,
+        });
+      }
       if (err instanceof DOMException && err.name === 'AbortError') {
         throw new AnalysisRequestError({
           message: 'Analysis was cancelled.',
@@ -223,6 +300,9 @@ export async function analyzeAnimalImage(
         canRetry: true,
         fallbackRecommended: true,
       });
+    } finally {
+      clearTimeout(timeoutId);
+      signal?.removeEventListener('abort', onCallerAbort);
     }
 
     let data: Record<string, unknown> | null = null;
@@ -287,24 +367,43 @@ export async function analyzeAnimalImage(
     cloudCooldownUntilMs = 0;
     cloudCooldownMessage = '';
 
+    const clientRoundTripMs = Math.round(
+      (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0,
+    );
     const rawMeta = (data._meta && typeof data._meta === 'object' ? data._meta : {}) as Record<
       string,
       unknown
     >;
+    const rawTimings = (
+      rawMeta.timings && typeof rawMeta.timings === 'object' ? rawMeta.timings : {}
+    ) as Record<string, unknown>;
     const cachedOnServer =
       Boolean(rawMeta.cached) || response.headers.get('X-Faunexis-Cache') === 'HIT';
     const model =
       typeof rawMeta.model === 'string'
         ? rawMeta.model
-        : response.headers.get('X-Faunexis-Model') || 'gemini-4-hydrogen';
+        : response.headers.get('X-Faunexis-Model') || 'gemini-helium';
 
     // Strip runtime _meta before sanitizing so DetectionRecord/Firestore schema remains unchanged
     const analysis = sanitizeAnalysisResponse(data);
 
-    if (cacheKey) {
+    // Only persist to client cache immediately when no supplementary enrichment is still pending
+    const needsDetails = analysis.animals.some((a) => !isAnimalDetailsPopulated(a));
+    if (cacheKey && !needsDetails) {
       clientMemoryCache.set(cacheKey, { analysis, model });
       void saveCachedAnalysis(cacheKey, analysis, model);
     }
+
+    const timings = {
+      geminiMs: typeof rawTimings.geminiMs === 'number' ? rawTimings.geminiMs : undefined,
+      parseMs: typeof rawTimings.parseMs === 'number' ? rawTimings.parseMs : undefined,
+      serverTotalMs: typeof rawTimings.totalMs === 'number' ? rawTimings.totalMs : undefined,
+      clientRoundTripMs,
+    };
+
+    console.info(
+      `[FAUNEXIS Perf] primary-id model=${model} cache=${cachedOnServer ? 'HIT' : 'MISS'} geminiMs=${timings.geminiMs ?? 'n/a'} serverTotalMs=${timings.serverTotalMs ?? 'n/a'} clientRoundTripMs=${clientRoundTripMs}`,
+    );
 
     return {
       analysis,
@@ -312,6 +411,7 @@ export async function analyzeAnimalImage(
         engine: 'cloud',
         cached: cachedOnServer,
         model,
+        timings,
       },
     };
   };
@@ -319,9 +419,132 @@ export async function analyzeAnimalImage(
   return clientInFlight.run(dedupeKey, executeFetch);
 }
 
+export async function fetchSpeciesDetails(
+  animals: IdentifiedAnimal[],
+  signal?: AbortSignal,
+): Promise<{ detailsByKey: Record<string, SpeciesDetailsEntry>; durationMs: number; cached: boolean }> {
+  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const candidates = animals.filter((a) => a.identificationStatus === 'identified');
+  if (candidates.length === 0) {
+    return { detailsByKey: {}, durationMs: 0, cached: true };
+  }
+
+  const out: Record<string, SpeciesDetailsEntry> = {};
+  const missing: Array<{
+    key: string;
+    scientificName: string;
+    commonName: string;
+    biologicalCategory: string;
+  }> = [];
+  const seen = new Set<string>();
+
+  for (const animal of candidates) {
+    const key = makeSpeciesDetailsKey(
+      animal.scientificName,
+      animal.commonName,
+      animal.biologicalCategory,
+    );
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const cached = speciesDetailsMemoryCache.get(key);
+    if (cached) {
+      out[key] = cached;
+    } else {
+      missing.push({
+        key,
+        scientificName: animal.scientificName || '',
+        commonName: animal.commonName || '',
+        biologicalCategory: animal.biologicalCategory || 'Unknown',
+      });
+    }
+  }
+
+  if (missing.length === 0) {
+    const durationMs = Math.round(
+      (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0,
+    );
+    return { detailsByKey: out, durationMs, cached: true };
+  }
+
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    throw new Error('Offline — habitat and biology details could not be loaded.');
+  }
+
+  const batchKey = missing
+    .map((m) => m.key)
+    .sort()
+    .join('||');
+
+  const fetched = await speciesDetailsInFlight.run(batchKey, async () => {
+    const timeoutController = new AbortController();
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      timeoutController.abort();
+    }, SPECIES_DETAILS_CLIENT_TIMEOUT_MS);
+    const onCallerAbort = () => timeoutController.abort();
+    if (signal) {
+      if (signal.aborted) {
+        clearTimeout(timeoutId);
+        throw new DOMException('Cancelled', 'AbortError');
+      }
+      signal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+
+    try {
+      const response = await fetch('/api/species-details', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          species: missing.map((m) => ({
+            scientificName: m.scientificName,
+            commonName: m.commonName,
+            biologicalCategory: m.biologicalCategory,
+          })),
+        }),
+        signal: timeoutController.signal,
+      });
+
+      const data = (await response.json().catch(() => null)) as {
+        detailsByKey?: Record<string, SpeciesDetailsEntry>;
+        error?: string;
+      } | null;
+
+      if (!response.ok || !data?.detailsByKey) {
+        throw new Error(data?.error || 'Could not load species habitat and biology details right now.');
+      }
+
+      const map: Record<string, SpeciesDetailsEntry> = {};
+      for (const [k, entry] of Object.entries(data.detailsByKey)) {
+        if (!entry || typeof entry !== 'object') continue;
+        speciesDetailsMemoryCache.set(k, entry);
+        map[k] = entry;
+      }
+      return map;
+    } catch (err) {
+      if (timedOut) {
+        throw new Error('Species details took too long to load. Tap Retry to try again.');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timeoutId);
+      signal?.removeEventListener('abort', onCallerAbort);
+    }
+  });
+
+  Object.assign(out, fetched);
+  const durationMs = Math.round(
+    (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0,
+  );
+  console.info(
+    `[FAUNEXIS Perf] species-details count=${missing.length} durationMs=${durationMs}`,
+  );
+  return { detailsByKey: out, durationMs, cached: false };
+}
+
 export async function fetchConservationInfo(
   params: { scientificName?: string | null; commonName?: string | null },
-  signal?: AbortSignal,
+  _signal?: AbortSignal,
 ): Promise<ConservationInfo> {
   const sci = (params.scientificName || '').trim();
   const common = (params.commonName || '').trim();
@@ -329,60 +552,67 @@ export async function fetchConservationInfo(
     throw new Error('Provide a species name to check conservation status.');
   }
 
+  const cacheKey = `${sci.toLowerCase()}|${common.toLowerCase()}`;
+  const cached = conservationMemoryCache.get(cacheKey);
+  if (cached) return cached;
+
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     throw new Error('You appear to be offline. Conservation lookup requires an internet connection.');
   }
 
-  const query = new URLSearchParams();
-  if (sci) query.set('scientificName', sci);
-  if (common) query.set('commonName', common);
+  return conservationInFlight.run(cacheKey, async () => {
+    const query = new URLSearchParams();
+    if (sci) query.set('scientificName', sci);
+    if (common) query.set('commonName', common);
 
-  const response = await fetch(`/api/conservation?${query.toString()}`, {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-    signal,
+    const response = await fetch(`/api/conservation?${query.toString()}`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    });
+
+    let data: Record<string, unknown>;
+    try {
+      data = (await response.json()) as Record<string, unknown>;
+    } catch {
+      throw new Error(`Unexpected response from conservation service (HTTP ${response.status}).`);
+    }
+
+    if (!response.ok) {
+      const message =
+        typeof data.error === 'string'
+          ? data.error
+          : `Conservation lookup failed (HTTP ${response.status}).`;
+      throw new Error(message);
+    }
+
+    const code = normalizeConservationCode(data.statusCode);
+    const meta = CONSERVATION_STATUS_META[code];
+
+    const result: ConservationInfo = {
+      queryName: typeof data.queryName === 'string' ? data.queryName : sci || common,
+      matchedScientificName:
+        typeof data.matchedScientificName === 'string' ? data.matchedScientificName : null,
+      matchedCommonName: typeof data.matchedCommonName === 'string' ? data.matchedCommonName : null,
+      statusCode: code,
+      statusLabel: typeof data.statusLabel === 'string' ? data.statusLabel : meta.label,
+      isThreatened: Boolean(data.isThreatened),
+      isSensitive: isSensitiveConservationStatus(code),
+      authority: typeof data.authority === 'string' ? data.authority : null,
+      assessmentSource: typeof data.assessmentSource === 'string' ? data.assessmentSource : null,
+      sourceUrl: isSafeHttpsUrl(data.sourceUrl) ? data.sourceUrl : null,
+      wikipediaUrl: isSafeHttpsUrl(data.wikipediaUrl) ? data.wikipediaUrl : null,
+      summary: typeof data.summary === 'string' ? data.summary : null,
+      threats: Array.isArray(data.threats)
+        ? data.threats.filter((t): t is string => typeof t === 'string')
+        : [],
+      protectionActions: Array.isArray(data.protectionActions)
+        ? data.protectionActions.filter((a): a is string => typeof a === 'string')
+        : [],
+      retrievedAtMs: typeof data.retrievedAtMs === 'number' ? data.retrievedAtMs : Date.now(),
+    };
+    conservationMemoryCache.set(cacheKey, result);
+    return result;
   });
-
-  let data: Record<string, unknown>;
-  try {
-    data = (await response.json()) as Record<string, unknown>;
-  } catch {
-    throw new Error(`Unexpected response from conservation service (HTTP ${response.status}).`);
-  }
-
-  if (!response.ok) {
-    const message =
-      typeof data.error === 'string'
-        ? data.error
-        : `Conservation lookup failed (HTTP ${response.status}).`;
-    throw new Error(message);
-  }
-
-  const code = normalizeConservationCode(data.statusCode);
-  const meta = CONSERVATION_STATUS_META[code];
-
-  return {
-    queryName: typeof data.queryName === 'string' ? data.queryName : sci || common,
-    matchedScientificName:
-      typeof data.matchedScientificName === 'string' ? data.matchedScientificName : null,
-    matchedCommonName: typeof data.matchedCommonName === 'string' ? data.matchedCommonName : null,
-    statusCode: code,
-    statusLabel: typeof data.statusLabel === 'string' ? data.statusLabel : meta.label,
-    isThreatened: Boolean(data.isThreatened),
-    isSensitive: isSensitiveConservationStatus(code),
-    authority: typeof data.authority === 'string' ? data.authority : null,
-    assessmentSource: typeof data.assessmentSource === 'string' ? data.assessmentSource : null,
-    sourceUrl: isSafeHttpsUrl(data.sourceUrl) ? data.sourceUrl : null,
-    wikipediaUrl: isSafeHttpsUrl(data.wikipediaUrl) ? data.wikipediaUrl : null,
-    summary: typeof data.summary === 'string' ? data.summary : null,
-    threats: Array.isArray(data.threats)
-      ? data.threats.filter((t): t is string => typeof t === 'string')
-      : [],
-    protectionActions: Array.isArray(data.protectionActions)
-      ? data.protectionActions.filter((a): a is string => typeof a === 'string')
-      : [],
-    retrievedAtMs: typeof data.retrievedAtMs === 'number' ? data.retrievedAtMs : Date.now(),
-  };
 }
 
 export async function searchGeneralLocation(

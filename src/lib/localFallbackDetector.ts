@@ -5,7 +5,12 @@ import type {
   LiveDetectionHint,
   SpeciesCandidate,
 } from '../types/faunexis';
-import { detectAnimalsInImage, loadAnimalDetector, type RawAnimalDetection } from './animalDetector';
+import {
+  detectAnimalsInImage,
+  getLoadedAnimalDetector,
+  loadAnimalDetector,
+  type RawAnimalDetection,
+} from './animalDetector';
 import {
   BIOCLIP_MODEL_NAME,
   classifyImageWithBioClip,
@@ -205,10 +210,13 @@ export async function runLocalFallbackDetection(
   const iw = img.naturalWidth || img.width || image.width;
   const ih = img.naturalHeight || img.height || image.height;
 
-  // Start lightweight auxiliary models in parallel with BioCLIP (neither failure blocks BioCLIP)
-  const cocoPromise = loadAnimalDetector('accurate')
-    .catch(() => loadAnimalDetector('fast'))
-    .catch(() => null);
+  // Reuse an already-initialized COCO-SSD model when available (e.g. from Live Camera)
+  const existingCoco = getLoadedAnimalDetector();
+  const cocoPromise = existingCoco
+    ? Promise.resolve(existingCoco)
+    : loadAnimalDetector('accurate')
+        .catch(() => loadAnimalDetector('fast'))
+        .catch(() => null);
   const mobileNetPromiseLocal = loadMobileNetGuard().catch(() => null);
 
   // Primary classifier: BioCLIP (TreeOfLife-10M, 1,564 global wildlife species)

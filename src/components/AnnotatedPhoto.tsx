@@ -1,15 +1,18 @@
-import React, { useState } from 'react';
-import { ImageOff } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { ImageOff, RefreshCw } from 'lucide-react';
 import type { IdentifiedAnimal } from '../types/faunexis';
 
 interface AnnotatedPhotoProps {
   src?: string | null;
+  photoUrl?: string | null;
+  localPhotoDataUrl?: string | null;
   alt: string;
   animals: IdentifiedAnimal[];
   selectedIndex: number;
   onSelectAnimal?: (index: number) => void;
   showBoxes?: boolean;
   showConfidence?: boolean;
+  fallbackTitle?: string;
   fallbackCaption?: string;
 }
 
@@ -24,25 +27,61 @@ const BOX_COLORS = [
 
 export const AnnotatedPhoto: React.FC<AnnotatedPhotoProps> = ({
   src,
+  photoUrl,
+  localPhotoDataUrl,
   alt,
   animals,
   selectedIndex,
   onSelectAnimal,
   showBoxes = true,
   showConfidence = true,
-  fallbackCaption = 'Photograph stored only on the original device',
+  fallbackTitle,
+  fallbackCaption,
 }) => {
   const [imgError, setImgError] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
   const [dimensions, setDimensions] = useState<{ w: number; h: number }>({ w: 1000, h: 750 });
 
-  if (!src || imgError) {
+  // Prefer permanent cloud photoUrl exclusively — never mask a broken cloud URL behind a local copy.
+  const hasCloudUrl = Boolean(photoUrl && photoUrl.trim().length > 0);
+  const displaySrc = hasCloudUrl ? photoUrl! : localPhotoDataUrl || src || null;
+
+  useEffect(() => {
+    setImgError(false);
+    setRetryCount(0);
+  }, [displaySrc]);
+
+  if (!displaySrc || imgError) {
+    const title =
+      fallbackTitle ??
+      (hasCloudUrl && imgError
+        ? 'Could not load cloud photo'
+        : 'Photo not available on this device');
+    const caption =
+      fallbackCaption ??
+      (hasCloudUrl && imgError
+        ? 'Check your internet connection and retry loading the photo from cloud storage.'
+        : 'This identification does not have a cloud photo uploaded yet.');
     return (
       <div className="flex aspect-4/3 w-full flex-col items-center justify-center rounded-2xl border border-line bg-forest-100/70 px-6 text-center">
         <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-white text-forest-800 border border-line">
           <ImageOff className="h-5 w-5" aria-hidden="true" />
         </div>
-        <p className="mt-3 text-sm font-medium text-ink-900">Photo unavailable locally</p>
-        <p className="mt-1 max-w-xs text-xs leading-relaxed text-ink-500">{fallbackCaption}</p>
+        <p className="mt-3 text-sm font-medium text-ink-900">{title}</p>
+        <p className="mt-1 max-w-xs text-xs leading-relaxed text-ink-500">{caption}</p>
+        {hasCloudUrl && imgError && (
+          <button
+            type="button"
+            onClick={() => {
+              setImgError(false);
+              setRetryCount((c) => c + 1);
+            }}
+            className="mt-3 inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-line bg-white px-3 py-1.5 text-xs font-semibold text-forest-800 hover:bg-forest-50 transition-colors"
+          >
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            Retry loading
+          </button>
+        )}
       </div>
     );
   }
@@ -56,8 +95,10 @@ export const AnnotatedPhoto: React.FC<AnnotatedPhotoProps> = ({
   return (
     <div className="relative overflow-hidden rounded-2xl border border-line bg-forest-950">
       <img
-        src={src}
+        key={`${displaySrc}_${retryCount}`}
+        src={displaySrc}
         alt={alt}
+        loading="eager"
         referrerPolicy="no-referrer"
         onError={() => setImgError(true)}
         onLoad={(e) => {

@@ -210,9 +210,11 @@ interface SightingsMapProps {
   isAdmin?: boolean;
   photoBusyId?: string | null;
   photoBusyStage?: 'uploading' | 'saving' | null;
+  checkingCloudId?: string | null;
   recoveringAll?: boolean;
   photoErrors?: Record<string, MapPhotoError>;
   onRetryPhoto?: (sighting: SightingReport) => void;
+  onCheckCloudPhoto?: (sighting: SightingReport) => void;
   onReuploadPhoto?: (sighting: SightingReport) => void;
   onSignIn?: () => void;
 }
@@ -226,9 +228,11 @@ export const SightingsMap: React.FC<SightingsMapProps> = ({
   isAdmin = false,
   photoBusyId = null,
   photoBusyStage = null,
+  checkingCloudId = null,
   recoveringAll = false,
   photoErrors = {},
   onRetryPhoto,
+  onCheckCloudPhoto,
   onReuploadPhoto,
   onSignIn,
 }) => {
@@ -449,6 +453,7 @@ export const SightingsMap: React.FC<SightingsMapProps> = ({
                 !selectedSighting.photoUrl && isVerifiedUser && (isOwner || isAdmin) && onReuploadPhoto,
               );
               const isPhotoBusy = photoBusyId === selectedSighting.id;
+              const isCheckingCloud = checkingCloudId === selectedSighting.id;
               const selectedPhotoError = photoErrors[selectedSighting.id];
               return (
                 <div>
@@ -514,7 +519,7 @@ export const SightingsMap: React.FC<SightingsMapProps> = ({
                           {selectedSighting.localPhotoDataUrl && onRetryPhoto && (
                             <button
                               type="button"
-                              disabled={recoveringAll || Boolean(photoBusyId)}
+                              disabled={recoveringAll || Boolean(photoBusyId) || Boolean(checkingCloudId)}
                               onClick={() => onRetryPhoto(selectedSighting)}
                               className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-[#78350F] px-3 py-1 text-xs font-semibold text-white hover:bg-[#5C280B] disabled:opacity-50"
                             >
@@ -530,9 +535,24 @@ export const SightingsMap: React.FC<SightingsMapProps> = ({
                                 : 'Upload saved photo'}
                             </button>
                           )}
+                          {!selectedSighting.localPhotoDataUrl && onCheckCloudPhoto && (
+                            <button
+                              type="button"
+                              disabled={recoveringAll || Boolean(photoBusyId) || Boolean(checkingCloudId)}
+                              onClick={() => onCheckCloudPhoto(selectedSighting)}
+                              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[#F59E0B]/60 bg-white px-3 py-1 text-xs font-semibold text-[#78350F] hover:bg-[#FEF3C7] disabled:opacity-50"
+                            >
+                              {isCheckingCloud ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <Search className="h-3.5 w-3.5" aria-hidden="true" />
+                              )}
+                              {isCheckingCloud ? 'Checking…' : 'Check cloud'}
+                            </button>
+                          )}
                           <button
                             type="button"
-                            disabled={recoveringAll || Boolean(photoBusyId)}
+                            disabled={recoveringAll || Boolean(photoBusyId) || Boolean(checkingCloudId)}
                             onClick={() => onReuploadPhoto?.(selectedSighting)}
                             className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[#F59E0B]/60 bg-white px-3 py-1 text-xs font-semibold text-[#78350F] hover:bg-[#FEF3C7] disabled:opacity-50"
                           >

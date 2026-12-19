@@ -24,6 +24,7 @@ export interface StorageUploadError {
   message: string;
   rawCode?: string;
   httpStatus?: number;
+  retryAfterSec?: number;
   serverResponse?: string;
   detail?: string;
 }
@@ -40,6 +41,7 @@ export interface ClassifyStorageErrorOptions {
   isOffline?: boolean;
   bucket?: string;
   storagePath?: string;
+  provider?: 'imagekit' | 'firebase';
 }
 
 const BUCKET_UNAVAILABLE_COOLDOWN_MS = 2 * 60 * 1000;
@@ -149,9 +151,14 @@ export function classifyStorageError(
     message?: unknown;
     status_?: unknown;
     status?: unknown;
+    retryAfterSec?: unknown;
     serverResponse?: unknown;
     customData?: { serverResponse?: unknown };
   };
+  const providerLabel =
+    options?.provider === 'imagekit' || options?.bucket === 'imagekit'
+      ? 'ImageKit cloud storage'
+      : 'Firebase Storage';
   const rawCode = typeof obj.code === 'string' && obj.code.trim() ? obj.code.trim() : '';
   const code = rawCode.toLowerCase();
   const message = typeof obj.message === 'string' ? obj.message : String(err ?? '');
@@ -170,6 +177,10 @@ export function classifyStorageError(
       : typeof obj.status === 'number' && obj.status > 0
         ? obj.status
         : 0;
+  const retryAfterSec =
+    typeof obj.retryAfterSec === 'number' && Number.isFinite(obj.retryAfterSec) && obj.retryAfterSec > 0
+      ? obj.retryAfterSec
+      : undefined;
 
   const meta = {
     rawCode: rawCode || undefined,
@@ -211,8 +222,7 @@ export function classifyStorageError(
       code: 'TIMEOUT',
       retryable: true,
       setupRequired: false,
-      message:
-        'Photo upload timed out before Firebase Storage responded. Your photograph is saved on this device — retry when your connection is stable.',
+      message: `Photo upload timed out before ${providerLabel} responded. Your photograph is saved on this device — retry when your connection is stable.`,
     };
   }
 
@@ -309,8 +319,18 @@ export function classifyStorageError(
       code: 'QUOTA_EXCEEDED',
       retryable: false,
       setupRequired: false,
-      message:
-        'Firebase Storage quota has been reached. Your photograph stays saved on this device until storage space is available.',
+      message: `${providerLabel} quota has been reached. Your photograph stays saved on this device until storage space is available.`,
+    };
+  }
+
+  if (code === 'throttled' || httpStatus === 429) {
+    return {
+      ...meta,
+      code: 'NETWORK',
+      retryable: true,
+      setupRequired: false,
+      retryAfterSec,
+      message: `${providerLabel} is temporarily rate-limiting uploads. Retrying shortly…`,
     };
   }
 
@@ -342,17 +362,17 @@ export function classifyStorageError(
       code: 'NETWORK',
       retryable: true,
       setupRequired: false,
-      message: `Could not reach Firebase Storage due to a network error${httpStatus ? ` (HTTP ${httpStatus})` : ''}. Your photograph is saved on this device — retry shortly.`,
+      message: `Could not reach ${providerLabel} due to a network error${httpStatus ? ` (HTTP ${httpStatus})` : ''}. Your photograph is saved on this device — retry shortly.`,
     };
   }
 
-  const fallbackReason = serverMessage || message.trim().slice(0, 180) || 'Unexpected Firebase Storage error.';
+  const fallbackReason = serverMessage || message.trim().slice(0, 180) || `Unexpected ${providerLabel} error.`;
   return {
     ...meta,
     code: 'UNKNOWN',
     retryable: true,
     setupRequired: false,
-    message: `Firebase Storage upload failed: ${fallbackReason}`,
+    message: `${providerLabel} upload failed: ${fallbackReason}`,
   };
 }
 
@@ -398,6 +418,7 @@ export interface RetryUploadOptions {
   sleep?: (ms: number) => Promise<void>;
   jitterFn?: () => number;
   isOffline?: () => boolean;
+  validateUrl?: (url: string) => boolean;
   resolveAmbiguousError?: (classified: StorageUploadError) => Promise<StorageUploadError>;
   onError?: (rawErr: unknown, classified: StorageUploadError, attempt: number) => void;
 }
@@ -424,6 +445,7 @@ export function runDedupedUploadWithRetry(options: RetryUploadOptions): Promise<
     sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     jitterFn = Math.random,
     isOffline = () => typeof navigator !== 'undefined' && navigator.onLine === false,
+    validateUrl,
     resolveAmbiguousError,
     onError,
   } = options;
@@ -457,7 +479,10 @@ export function runDedupedUploadWithRetry(options: RetryUploadOptions): Promise<
         const downloadUrl = typeof attemptRes === 'string' ? attemptRes : attemptRes.url;
         const photoFileId = typeof attemptRes === 'string' ? (storagePath ?? null) : attemptRes.fileId;
         const provider = typeof attemptRes === 'string' ? 'firebase' : attemptRes.provider;
-        if (!isSafeSightingPhotoUrl(downloadUrl, expectedOwnerUid, expectedSightingId)) {
+        const isUrlValid = validateUrl
+          ? validateUrl(downloadUrl)
+          : isSafeSightingPhotoUrl(downloadUrl, expectedOwnerUid, expectedSightingId);
+        if (!isUrlValid) {
           return {
             uploaded: false,
             photoUrl: null,
@@ -516,7 +541,7 @@ export function runDedupedUploadWithRetry(options: RetryUploadOptions): Promise<
           return { uploaded: false, photoUrl: null, photoFileId: null, provider: null, error: classified };
         }
         attempt += 1;
-        const delayMs = computeBackoffMs(attempt, null, baseDelayMs, 5000, jitterFn);
+        const delayMs = computeBackoffMs(attempt, classified.retryAfterSec ?? null, baseDelayMs, 5000, jitterFn);
         await sleep(delayMs);
       }
     }

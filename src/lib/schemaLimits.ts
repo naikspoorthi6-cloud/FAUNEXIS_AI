@@ -215,6 +215,33 @@ export function isSafeSightingPhotoUrl(
   return true;
 }
 
+const IMAGEKIT_DETECTION_URL_RE =
+  /^https:\/\/ik\.imagekit\.io\/[a-zA-Z0-9_\-]+\/faunexis\/detections\/[a-zA-Z0-9_%.\-/?=&]+$/;
+
+export function isImageKitDetectionUrl(value: unknown): value is string {
+  return typeof value === 'string' && IMAGEKIT_DETECTION_URL_RE.test(value);
+}
+
+export function isSafeDetectionPhotoUrl(
+  value: unknown,
+  expectedOwnerUid?: string,
+  expectedDetectionId?: string,
+): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > SCHEMA_LIMITS.sightingPhotoUrlMaxLength) {
+    return false;
+  }
+  if (!IMAGEKIT_DETECTION_URL_RE.test(value)) return false;
+
+  if (expectedOwnerUid && expectedDetectionId) {
+    const ikPrefix = `/faunexis/detections/${encodeURIComponent(expectedOwnerUid)}/${encodeURIComponent(expectedDetectionId)}`;
+    const idx = value.indexOf(ikPrefix);
+    if (idx === -1) return false;
+    const suffix = value.slice(idx + ikPrefix.length);
+    return /^(_[a-zA-Z0-9_\-]+)?\.(jpg|jpeg|png|webp)(\?[a-zA-Z0-9_%.\-&=]+)?$/.test(suffix);
+  }
+  return true;
+}
+
 /**
  * Protects wildlife locations before storing a public sighting document.
  * Sensitive species/habitats are snapped to a ~0.1 deg grid with bounded random offset

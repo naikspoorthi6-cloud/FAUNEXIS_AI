@@ -33,6 +33,10 @@ export function getDetectorBackend(): string {
   return activeBackend;
 }
 
+export function getLoadedAnimalDetector(): ObjectDetection | null {
+  return cachedModel;
+}
+
 export async function loadAnimalDetector(
   quality: 'fast' | 'accurate' = 'fast',
 ): Promise<ObjectDetection> {

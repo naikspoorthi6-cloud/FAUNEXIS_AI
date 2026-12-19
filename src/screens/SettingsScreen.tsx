@@ -1,6 +1,17 @@
 import React, { useEffect, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { Camera, Cloud, LogOut, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
+import {
+  Camera,
+  ChevronDown,
+  CloudAlert,
+  CloudCheck,
+  CloudOff,
+  CloudUpload,
+  LogOut,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+} from 'lucide-react';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 import { FIREBASE_PROJECT_ID, FIRESTORE_DATABASE_ID } from '../lib/firebase';
@@ -10,6 +21,9 @@ import type { UserPreferences } from '../types/faunexis';
 interface SettingsScreenProps {
   user: User | null;
   authBusy: boolean;
+  isAdmin?: boolean;
+  isOnline?: boolean;
+  cloudOffline?: boolean;
   preferences: UserPreferences;
   recordCount: number;
   pendingLocalCount: number;
@@ -59,6 +73,9 @@ const ToggleRow: React.FC<{
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   user,
   authBusy,
+  isAdmin = false,
+  isOnline = true,
+  cloudOffline = false,
   preferences,
   recordCount,
   pendingLocalCount,
@@ -77,6 +94,70 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [confirmClearPhotos, setConfirmClearPhotos] = useState(false);
   const [busy, setBusy] = useState(false);
   const [permissionMessage, setPermissionMessage] = useState<string | null>(null);
+  const [avatarFailed, setAvatarFailed] = useState(false);
+
+  useEffect(() => {
+    setAvatarFailed(false);
+  }, [user?.photoURL]);
+
+  const syncStatus = (() => {
+    if (!user) {
+      return {
+        label: 'Not signed in',
+        icon: CloudOff,
+        iconClass: 'text-ink-500',
+        containerClass: 'bg-forest-50 text-ink-700 border-line',
+        spin: false,
+      };
+    }
+    if (!user.emailVerified) {
+      return {
+        label: 'Local only',
+        icon: CloudAlert,
+        iconClass: 'text-[#B45309]',
+        containerClass: 'bg-[#FFFBEB] text-[#92400E] border-[#FDE68A]',
+        spin: false,
+      };
+    }
+    if (syncing) {
+      return {
+        label: 'Syncing…',
+        icon: RefreshCw,
+        iconClass: 'text-forest-800',
+        containerClass: 'bg-forest-100/70 text-forest-900 border-line',
+        spin: true,
+      };
+    }
+    if (!isOnline || cloudOffline) {
+      return {
+        label: 'Offline',
+        icon: CloudOff,
+        iconClass: 'text-[#B45309]',
+        containerClass: 'bg-[#FFFBEB] text-[#92400E] border-[#FDE68A]',
+        spin: false,
+      };
+    }
+    if (pendingLocalCount > 0) {
+      return {
+        label: `${pendingLocalCount} pending`,
+        icon: CloudUpload,
+        iconClass: 'text-[#B45309]',
+        containerClass: 'bg-[#FFFBEB] text-[#92400E] border-[#FDE68A]',
+        spin: false,
+      };
+    }
+    return {
+      label: 'Synced',
+      icon: CloudCheck,
+      iconClass: 'text-forest-800',
+      containerClass: 'bg-forest-100/70 text-forest-900 border-line',
+      spin: false,
+    };
+  })();
+  const SyncIcon = syncStatus.icon;
+  const userInitial = (user?.displayName || user?.email || 'G').trim().charAt(0).toUpperCase();
+  const safePhotoUrl =
+    user?.photoURL && /^https:\/\//i.test(user.photoURL) && !avatarFailed ? user.photoURL : null;
 
   useEffect(() => {
     setThresholdDraft(preferences.confidenceThreshold);
@@ -169,45 +250,84 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       </header>
 
       {/* Account & Cloud Sync */}
-      <section className="rounded-2xl border border-line bg-white p-6">
-        <div className="flex items-start justify-between gap-4">
-          <div className="min-w-0">
-            <h2 className="font-display text-xl font-semibold text-ink-900">
+      <section className="rounded-2xl border border-line bg-white p-6 sm:p-7">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="min-w-0 flex-1">
+            <h2 className="font-display text-xl font-semibold tracking-tight text-ink-900">
               Account and sync
             </h2>
-            {user ? (
-              <div className="mt-2">
-                <p className="text-sm font-semibold text-ink-900 truncate">
+          </div>
+          <div
+            className={`inline-flex shrink-0 items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium whitespace-nowrap ${syncStatus.containerClass}`}
+            role="status"
+            aria-live="polite"
+          >
+            <SyncIcon
+              className={`h-4 w-4 shrink-0 ${syncStatus.iconClass} ${syncStatus.spin ? 'animate-spin' : ''}`}
+              aria-hidden="true"
+            />
+            <span className="tabular-nums">{syncStatus.label}</span>
+          </div>
+        </div>
+
+        {user ? (
+          <div className="mt-5 space-y-4">
+            <div className="flex items-center gap-3.5 rounded-xl border border-line bg-forest-50/50 px-4 py-3.5">
+              {safePhotoUrl ? (
+                <img
+                  src={safePhotoUrl}
+                  alt=""
+                  referrerPolicy="no-referrer"
+                  onError={() => setAvatarFailed(true)}
+                  className="h-11 w-11 shrink-0 rounded-full border border-line object-cover"
+                />
+              ) : (
+                <div
+                  aria-hidden="true"
+                  className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-forest-800 font-display text-base font-semibold text-white"
+                >
+                  {userInitial}
+                </div>
+              )}
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm font-semibold text-ink-900 sm:text-base">
                   {user.displayName || 'Google Account'}
                 </p>
-                <p className="text-xs text-ink-500 truncate">{user.email}</p>
-                {user.emailVerified ? (
-                  <p className="mt-2 text-xs leading-relaxed text-ink-700">
-                    Analyzed identification records and preferences sync to your private Firestore database (project{' '}
-                    <span className="font-mono text-[11px]">{FIREBASE_PROJECT_ID}</span>, database{' '}
-                    <span className="font-mono text-[11px]">{FIRESTORE_DATABASE_ID}</span>). Private scan photographs stay stored locally on this device, while submitted community sighting photographs are uploaded to permanent cloud storage when configured.
-                  </p>
-                ) : (
-                  <p className="mt-2 text-xs leading-relaxed text-[#92400E]">
-                    This account email is not verified. Cloud sync requires a verified Google email, so new scans are saved locally only.
-                  </p>
-                )}
-                {pendingLocalCount > 0 && (
-                  <p className="mt-1.5 text-xs font-medium text-[#92400E] tabular-nums">
-                    {pendingLocalCount} local {pendingLocalCount === 1 ? 'entry is' : 'entries are'} waiting to sync to Firestore.
-                  </p>
+                {user.email && (
+                  <p className="truncate text-xs text-ink-500 sm:text-sm">{user.email}</p>
                 )}
               </div>
+            </div>
+
+            {user.emailVerified ? (
+              <p className="max-w-2xl text-sm leading-relaxed text-ink-700">
+                Your account is connected. Your identification history, photographs, and preferences are synced across your devices, so you can access your wildlife discoveries whenever you sign in.
+              </p>
             ) : (
-              <p className="mt-2 text-sm leading-relaxed text-ink-700">
-                Sign in with Google to store your analyzed detection history and preferences in Cloud Firestore. Without signing in, entries remain saved only in this browser and will not appear in Firebase.
+              <p className="max-w-2xl text-sm leading-relaxed text-[#92400E]">
+                This account email is not verified. Cloud sync requires a verified Google email, so new identifications are saved only on this device.
+              </p>
+            )}
+
+            {user.emailVerified && (!isOnline || cloudOffline) && (
+              <p className="text-xs leading-relaxed text-[#92400E]">
+                You appear to be offline or temporarily disconnected. Changes stay safely on this device and will sync automatically when your connection returns.
+              </p>
+            )}
+
+            {pendingLocalCount > 0 && (
+              <p className="text-xs font-medium text-[#92400E] tabular-nums">
+                {pendingLocalCount} local {pendingLocalCount === 1 ? 'entry is' : 'entries are'} waiting to sync to your account.
               </p>
             )}
           </div>
-          <Cloud className="h-5 w-5 shrink-0 text-forest-800 mt-1" aria-hidden="true" />
-        </div>
+        ) : (
+          <p className="mt-4 max-w-2xl text-sm leading-relaxed text-ink-700">
+            Sign in with Google to sync your identification history, photographs, and preferences across your devices. Without signing in, entries remain saved only on this device.
+          </p>
+        )}
 
-        <div className="mt-5 flex flex-wrap items-center gap-3">
+        <div className="mt-6 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
           {user ? (
             <>
               {user.emailVerified && pendingLocalCount > 0 && (
@@ -215,7 +335,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   type="button"
                   disabled={syncing}
                   onClick={onSyncNow}
-                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-forest-800 px-4 py-2 text-sm font-semibold text-white hover:bg-forest-900 disabled:opacity-50 whitespace-nowrap transition-colors"
+                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-forest-800 px-5 py-2.5 text-sm font-semibold text-white hover:bg-forest-900 disabled:opacity-50 whitespace-nowrap transition-colors sm:w-auto"
                 >
                   <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
                   {syncing ? 'Syncing…' : `Sync local entries (${pendingLocalCount})`}
@@ -225,7 +345,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 type="button"
                 disabled={authBusy}
                 onClick={onSignOut}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-line bg-white px-4 py-2 text-sm font-medium text-ink-900 hover:bg-forest-50 disabled:opacity-50 whitespace-nowrap transition-colors"
+                className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-line bg-white px-5 py-2.5 text-sm font-medium text-ink-900 hover:bg-forest-50 disabled:opacity-50 whitespace-nowrap transition-colors sm:w-auto"
               >
                 <LogOut className="h-4 w-4" aria-hidden="true" />
                 Sign out
@@ -236,13 +356,58 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               type="button"
               disabled={authBusy}
               onClick={onSignIn}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-forest-800 px-5 py-2 text-sm font-semibold text-white hover:bg-forest-900 disabled:opacity-50 whitespace-nowrap transition-colors"
+              className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-forest-800 px-5 py-2.5 text-sm font-semibold text-white hover:bg-forest-900 disabled:opacity-50 whitespace-nowrap transition-colors sm:w-auto"
             >
-              {authBusy ? 'Signing in…' : 'Sign in with Google'}
+              {authBusy ? (
+                <>
+                  <RefreshCw className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  Signing in…
+                </>
+              ) : (
+                'Sign in with Google'
+              )}
             </button>
           )}
           <PWAInstallButton variant="secondary" />
         </div>
+
+        {isAdmin && (
+          <details className="group mt-6 border-t border-line pt-4">
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-ink-500 hover:text-ink-900 transition-colors">
+              <span>Administrator diagnostics</span>
+              <ChevronDown
+                className="h-4 w-4 shrink-0 transition-transform group-open:rotate-180"
+                aria-hidden="true"
+              />
+            </summary>
+            <dl className="mt-3 grid grid-cols-1 gap-3 rounded-xl border border-line bg-forest-50/50 p-4 text-xs sm:grid-cols-2">
+              <div>
+                <dt className="text-ink-500">Firebase project</dt>
+                <dd className="mt-0.5 break-all font-mono text-[11px] text-ink-900">
+                  {FIREBASE_PROJECT_ID}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-ink-500">Firestore database</dt>
+                <dd className="mt-0.5 break-all font-mono text-[11px] text-ink-900">
+                  {FIRESTORE_DATABASE_ID}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-ink-500">Cloud connection</dt>
+                <dd className="mt-0.5 font-medium text-ink-900">
+                  {!isOnline ? 'Browser offline' : cloudOffline ? 'Unreachable' : 'Connected'}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-ink-500">Account verification</dt>
+                <dd className="mt-0.5 font-medium text-ink-900">
+                  {user ? (user.emailVerified ? 'Verified' : 'Unverified') : 'Signed out'}
+                </dd>
+              </div>
+            </dl>
+          </details>
+        )}
       </section>
 
       {/* Permissions */}
@@ -382,7 +547,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           <ToggleRow
             id="toggle-local-photos"
             label="Store photographs locally"
-            description="Keep compressed copies of analyzed photos in local browser storage (IndexedDB) for your history cards. Photos are never written to Firestore."
+            description="Keep compressed offline copies of analyzed photos on this device. When signed in, identification photos are also backed up securely to your account."
             checked={preferences.savePhotosLocally}
             onChange={(value) => onUpdatePreferences({ ...preferences, savePhotosLocally: value })}
           />

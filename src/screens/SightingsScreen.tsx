@@ -45,6 +45,7 @@ import {
   attachSightingPhoto,
   createSightingReport,
   deleteSightingReport,
+  findAndLinkExistingCloudPhoto,
   IMAGEKIT_KEYS_CONSOLE_URL,
   listAllSightingsForAdmin,
   listApprovedSightings,
@@ -75,6 +76,7 @@ interface SightingsScreenProps {
   onClearDraft: () => void;
   onSignIn: () => void;
   onMySightingsChange: React.Dispatch<React.SetStateAction<SightingReport[]>>;
+  onRefreshMySightings?: (force?: boolean) => Promise<void> | void;
 }
 
 interface InlinePhotoError {
@@ -159,6 +161,7 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
   onClearDraft,
   onSignIn,
   onMySightingsChange,
+  onRefreshMySightings,
 }) => {
   const [tab, setTab] = useState<SightingsTab>(initialTab);
   const [approved, setApproved] = useState<SightingReport[]>([]);
@@ -182,6 +185,9 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
   const recoveryAttemptedKeyRef = useRef<string | null>(null);
   const approvedReqIdRef = useRef(0);
   const adminReqIdRef = useRef(0);
+  const lastAutoRefreshRef = useRef(0);
+  const onRefreshMySightingsRef = useRef(onRefreshMySightings);
+  onRefreshMySightingsRef.current = onRefreshMySightings;
   const [animalName, setAnimalName] = useState('');
   const [scientificName, setScientificName] = useState('');
   const [sightingDate, setSightingDate] = useState(getTodayIsoDate());
@@ -206,6 +212,8 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
   // Per-sighting photo retry / repair upload state & exact inline errors
   const [photoBusyId, setPhotoBusyId] = useState<string | null>(null);
   const [photoBusyStage, setPhotoBusyStage] = useState<'uploading' | 'saving' | null>(null);
+  const [checkingCloudId, setCheckingCloudId] = useState<string | null>(null);
+  const [refreshingMine, setRefreshingMine] = useState(false);
   const [photoErrors, setPhotoErrors] = useState<Record<string, InlinePhotoError>>({});
   const [recoveringAll, setRecoveringAll] = useState(false);
 
@@ -291,8 +299,33 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
   useEffect(() => {
     if (tab === 'map') {
       void loadApproved();
+    } else if (tab === 'mine' && isVerified) {
+      void onRefreshMySightingsRef.current?.(false);
     }
-  }, [user?.uid, tab]);
+  }, [user?.uid, isVerified, tab]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const handleForeground = () => {
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastAutoRefreshRef.current < 10_000) return;
+      lastAutoRefreshRef.current = now;
+      if (tab === 'map') {
+        void loadApproved();
+      } else if (tab === 'mine' && isVerified) {
+        void onRefreshMySightingsRef.current?.(false);
+      } else if (tab === 'moderation' && isAdmin) {
+        void loadAdminQueue();
+      }
+    };
+    window.addEventListener('focus', handleForeground);
+    document.addEventListener('visibilitychange', handleForeground);
+    return () => {
+      window.removeEventListener('focus', handleForeground);
+      document.removeEventListener('visibilitychange', handleForeground);
+    };
+  }, [tab, isVerified, isAdmin, user?.uid]);
 
   useEffect(() => {
     if (!isAdmin) {
@@ -665,6 +698,66 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
     }
   };
 
+  const handleRefreshMine = async () => {
+    if (!onRefreshMySightings || refreshingMine) return;
+    setRefreshingMine(true);
+    try {
+      await onRefreshMySightings(true);
+    } finally {
+      setRefreshingMine(false);
+    }
+  };
+
+  const handleCheckCloudPhoto = async (item: SightingReport) => {
+    if (checkingCloudId || photoBusyId) return;
+    if (!user || !user.emailVerified) {
+      const msg = 'Sign in with a verified Google account to check cloud storage.';
+      setPhotoErrors((prev) => ({ ...prev, [item.id]: { message: msg } }));
+      setBanner({ tone: 'error', text: msg });
+      return;
+    }
+    setCheckingCloudId(item.id);
+    setPhotoErrors((prev) => {
+      const next = { ...prev };
+      delete next[item.id];
+      return next;
+    });
+    setBanner(null);
+    try {
+      const res = await findAndLinkExistingCloudPhoto({ user, sighting: item, isAdmin });
+      if (res.linked && res.updated) {
+        applyUpdatedSighting(res.updated, item.moderationStatus);
+        setBanner({
+          tone: 'success',
+          text: res.requeuedForReview
+            ? 'Found your photograph in ImageKit cloud storage and linked it. Your sighting was returned to Pending review so a moderator can verify it.'
+            : 'Found your photograph in ImageKit cloud storage and linked it to this sighting.',
+        });
+      } else if (res.error) {
+        const inline = toInlinePhotoError(res.error, 'Could not check ImageKit cloud storage.');
+        setPhotoErrors((prev) => ({ ...prev, [item.id]: inline }));
+        setBanner({
+          tone: 'error',
+          text: inline.message,
+          detail: inline.detail,
+          actionUrl: inline.actionUrl,
+          actionLabel: inline.actionLabel,
+        });
+      } else {
+        setBanner({
+          tone: 'info',
+          text: 'No uploaded photograph was found in ImageKit for this sighting yet. Use Re-upload photo to upload it from this device.',
+        });
+      }
+    } catch (err) {
+      const msg = formatFirestoreUserError(err);
+      setPhotoErrors((prev) => ({ ...prev, [item.id]: { message: msg } }));
+      setBanner({ tone: 'error', text: msg });
+    } finally {
+      setCheckingCloudId(null);
+    }
+  };
+
   const handleRecoverAllLocalPhotos = async () => {
     if (recoveringAll || photoBusyId) return;
     if (!user || !user.emailVerified) {
@@ -991,6 +1084,17 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
             Refresh map
           </button>
         )}
+        {tab === 'mine' && isVerified && onRefreshMySightings && (
+          <button
+            type="button"
+            disabled={refreshingMine || loadingMine}
+            onClick={() => void handleRefreshMine()}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-line bg-white px-3.5 py-2 text-xs font-semibold text-ink-900 hover:bg-forest-50 disabled:opacity-50 whitespace-nowrap transition-colors"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${refreshingMine || loadingMine ? 'animate-spin' : ''}`} aria-hidden="true" />
+            Refresh reports
+          </button>
+        )}
       </header>
 
       {/* Segmented Navigation Tabs */}
@@ -1085,9 +1189,11 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
           isAdmin={isAdmin}
           photoBusyId={photoBusyId}
           photoBusyStage={photoBusyStage}
+          checkingCloudId={checkingCloudId}
           recoveringAll={recoveringAll}
           photoErrors={photoErrors}
           onRetryPhoto={(item) => void handleRetryPhoto(item)}
+          onCheckCloudPhoto={(item) => void handleCheckCloudPhoto(item)}
           onReuploadPhoto={triggerRepairPhotoPicker}
           onSignIn={onSignIn}
         />
@@ -1570,6 +1676,13 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
                           </div>
                         )}
 
+                        {item.photoUrl && !isEditing && (
+                          <p className="inline-flex items-center gap-1.5 text-xs text-forest-800">
+                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>Synced to cloud storage</span>
+                          </p>
+                        )}
+
                         {canAttachMissingPhoto && !isEditing && (
                           <div className="space-y-2 rounded-xl border border-[#FDE68A] bg-[#FFFBEB]/80 px-3.5 py-2.5 text-xs text-[#78350F]">
                             <div className="flex flex-wrap items-center justify-between gap-2.5">
@@ -1591,7 +1704,7 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
                                 {item.localPhotoDataUrl && (
                                   <button
                                     type="button"
-                                    disabled={recoveringAll || Boolean(photoBusyId)}
+                                    disabled={recoveringAll || Boolean(photoBusyId) || Boolean(checkingCloudId)}
                                     onClick={() => void handleRetryPhoto(item)}
                                     className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg bg-[#78350F] px-3 py-1 text-xs font-semibold text-white hover:bg-[#5C280B] disabled:opacity-50 whitespace-nowrap"
                                   >
@@ -1607,9 +1720,24 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
                                       : 'Retry upload'}
                                   </button>
                                 )}
+                                {!item.localPhotoDataUrl && (
+                                  <button
+                                    type="button"
+                                    disabled={recoveringAll || Boolean(photoBusyId) || Boolean(checkingCloudId)}
+                                    onClick={() => void handleCheckCloudPhoto(item)}
+                                    className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-[#F59E0B]/50 bg-white px-3 py-1 text-xs font-semibold text-[#78350F] hover:bg-[#FEF3C7] disabled:opacity-50 whitespace-nowrap"
+                                  >
+                                    {checkingCloudId === item.id ? (
+                                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                                    ) : (
+                                      <Search className="h-3.5 w-3.5" aria-hidden="true" />
+                                    )}
+                                    {checkingCloudId === item.id ? 'Checking…' : 'Check cloud'}
+                                  </button>
+                                )}
                                 <button
                                   type="button"
-                                  disabled={recoveringAll || Boolean(photoBusyId)}
+                                  disabled={recoveringAll || Boolean(photoBusyId) || Boolean(checkingCloudId)}
                                   onClick={() => triggerRepairPhotoPicker(item)}
                                   className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-[#F59E0B]/50 bg-white px-3 py-1 text-xs font-semibold text-[#78350F] hover:bg-[#FEF3C7] disabled:opacity-50 whitespace-nowrap"
                                 >
@@ -1892,7 +2020,7 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
                               {item.localPhotoDataUrl && (
                                 <button
                                   type="button"
-                                  disabled={Boolean(photoBusyId)}
+                                  disabled={Boolean(photoBusyId) || Boolean(checkingCloudId)}
                                   onClick={() => void handleRetryPhoto(item)}
                                   className="inline-flex min-h-[30px] items-center gap-1 rounded-lg bg-[#78350F] px-2.5 py-1 text-xs font-semibold text-white hover:bg-[#5C280B] disabled:opacity-50"
                                 >
@@ -1908,9 +2036,24 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
                                     : 'Retry upload'}
                                 </button>
                               )}
+                              {!item.localPhotoDataUrl && (
+                                <button
+                                  type="button"
+                                  disabled={Boolean(photoBusyId) || Boolean(checkingCloudId)}
+                                  onClick={() => void handleCheckCloudPhoto(item)}
+                                  className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-line bg-white px-2.5 py-1 text-xs font-semibold text-ink-900 hover:bg-forest-50 disabled:opacity-50"
+                                >
+                                  {checkingCloudId === item.id ? (
+                                    <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                                  ) : (
+                                    <Search className="h-3 w-3" aria-hidden="true" />
+                                  )}
+                                  {checkingCloudId === item.id ? 'Checking…' : 'Check cloud'}
+                                </button>
+                              )}
                               <button
                                 type="button"
-                                disabled={Boolean(photoBusyId)}
+                                disabled={Boolean(photoBusyId) || Boolean(checkingCloudId)}
                                 onClick={() => triggerRepairPhotoPicker(item)}
                                 className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-line bg-white px-2.5 py-1 text-xs font-semibold text-ink-900 hover:bg-forest-50 disabled:opacity-50"
                               >

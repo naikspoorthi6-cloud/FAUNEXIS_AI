@@ -1,23 +1,33 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import type { User } from 'firebase/auth';
 import {
   AlertTriangle,
   ArrowLeft,
   Bookmark,
   CheckCircle2,
+  CloudCheck,
   Eye,
   EyeOff,
   Home,
+  ImagePlus,
   MapPin,
   MinusCircle,
   RefreshCw,
   ScanSearch,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { AnnotatedPhoto } from '../components/AnnotatedPhoto';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { ConservationCard } from '../components/ConservationCard';
 import { fetchConservationInfo } from '../lib/api';
 import { formatDetectionDateTime } from '../lib/formatters';
+import { prepareImageFile } from '../lib/imageUtils';
+import {
+  attachDetectionPhoto,
+  findAndLinkDetectionCloudPhoto,
+  retryDetectionPhotoUpload,
+} from '../lib/recordsService';
 import { SCHEMA_LIMITS } from '../lib/schemaLimits';
 import type {
   AnalysisMeta,
@@ -31,6 +41,7 @@ import type {
 interface ResultsScreenProps {
   record: DetectionRecord;
   isPersisted: boolean;
+  user?: User | null;
   imageQualityNotes?: string | null;
   analysisMeta?: AnalysisMeta | null;
   preferences: UserPreferences;
@@ -42,8 +53,15 @@ interface ResultsScreenProps {
   onOpenConservation: () => void;
   onReportSighting: (draft: SightingDraft) => void;
   onToggleSave: (record: DetectionRecord, userNotes: string) => Promise<void>;
-  onSaveNotes: (record: DetectionRecord, userNotes: string) => Promise<void>;
+  onSaveNotes: (
+    record: DetectionRecord,
+    userNotes: string,
+  ) => Promise<{ ok: boolean; error?: string }>;
   onDelete: (record: DetectionRecord) => Promise<void>;
+  onRecordUpdated?: (updated: DetectionRecord) => void;
+  detailsLoading?: boolean;
+  detailsError?: string | null;
+  onRetryDetails?: () => void;
 }
 
 const ColorDot: React.FC<{ hex: string; label: string }> = ({ hex, label }) => (
@@ -84,6 +102,7 @@ const ConfidenceMeter: React.FC<{ value: number; uncertain: boolean }> = ({
 export const ResultsScreen: React.FC<ResultsScreenProps> = ({
   record,
   isPersisted,
+  user,
   imageQualityNotes,
   analysisMeta,
   preferences,
@@ -97,11 +116,20 @@ export const ResultsScreen: React.FC<ResultsScreenProps> = ({
   onToggleSave,
   onSaveNotes,
   onDelete,
+  onRecordUpdated,
+  detailsLoading = false,
+  detailsError = null,
+  onRetryDetails,
 }) => {
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [showBoxes, setShowBoxes] = useState(preferences.showBoundingBoxes);
   const [notesDraft, setNotesDraft] = useState(record.userNotes);
+  const [savingNotes, setSavingNotes] = useState(false);
   const [notesSavedNotice, setNotesSavedNotice] = useState(false);
+  const [notesError, setNotesError] = useState<string | null>(null);
+  const savingNotesRef = useRef(false);
+  const notesTimerRef = useRef<number | null>(null);
+  const notesDirtyRef = useRef(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [conservationInfo, setConservationInfo] = useState<ConservationInfo | null>(null);
@@ -109,6 +137,11 @@ export const ResultsScreen: React.FC<ResultsScreenProps> = ({
   const [conservationError, setConservationError] = useState<string | null>(null);
   const [conservationRetryTick, setConservationRetryTick] = useState(0);
   const [retryCooldownSec, setRetryCooldownSec] = useState(0);
+  const [photoBusy, setPhotoBusy] = useState(false);
+  const [photoProgress, setPhotoProgress] = useState<number | null>(null);
+  const [photoActionError, setPhotoActionError] = useState<string | null>(null);
+  const [photoActionNotice, setPhotoActionNotice] = useState<string | null>(null);
+  const attachInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     const retryAt = analysisMeta?.retryAtMs;
@@ -123,10 +156,30 @@ export const ResultsScreen: React.FC<ResultsScreenProps> = ({
   }, [analysisMeta?.retryAtMs]);
 
   useEffect(() => {
+    return () => {
+      if (notesTimerRef.current !== null) {
+        window.clearTimeout(notesTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     setSelectedIndex(0);
     setNotesDraft(record.userNotes);
+    notesDirtyRef.current = false;
     setNotesSavedNotice(false);
-  }, [record.id, record.userNotes]);
+    setNotesError(null);
+    setPhotoActionError(null);
+    setPhotoActionNotice(null);
+    setPhotoProgress(null);
+  }, [record.id]);
+
+  useEffect(() => {
+    // Only pull updated server notes when the user doesn't have unsaved local edits
+    if (!notesDirtyRef.current) {
+      setNotesDraft(record.userNotes);
+    }
+  }, [record.userNotes]);
 
   const activeAnimal: IdentifiedAnimal | null =
     record.animals.length > 0 ? record.animals[selectedIndex] ?? record.animals[0] : null;
@@ -218,11 +271,42 @@ export const ResultsScreen: React.FC<ResultsScreenProps> = ({
 
   const StatusIcon = statusMeta.icon;
   const notesDirty = notesDraft.trim() !== record.userNotes.trim();
+  notesDirtyRef.current = notesDirty;
 
   const handleSaveNotesClick = async () => {
-    await onSaveNotes(record, notesDraft);
-    setNotesSavedNotice(true);
-    window.setTimeout(() => setNotesSavedNotice(false), 2200);
+    if (savingNotesRef.current || (!notesDirty && isPersisted)) return;
+    savingNotesRef.current = true;
+    setSavingNotes(true);
+    setNotesError(null);
+    setNotesSavedNotice(false);
+    if (notesTimerRef.current !== null) {
+      window.clearTimeout(notesTimerRef.current);
+      notesTimerRef.current = null;
+    }
+    try {
+      const outcome = await onSaveNotes(record, notesDraft);
+      if (outcome.ok) {
+        notesDirtyRef.current = false;
+        setNotesSavedNotice(true);
+        notesTimerRef.current = window.setTimeout(() => {
+          setNotesSavedNotice(false);
+          notesTimerRef.current = null;
+        }, 3000);
+      } else {
+        setNotesError(
+          outcome.error || 'Could not save your note. Your text is still here — please try again.',
+        );
+      }
+    } catch (err) {
+      setNotesError(
+        err instanceof Error
+          ? err.message
+          : 'Could not save your note. Your text is still here — please try again.',
+      );
+    } finally {
+      savingNotesRef.current = false;
+      setSavingNotes(false);
+    }
   };
 
   const handleConfirmDelete = async () => {
@@ -232,6 +316,99 @@ export const ResultsScreen: React.FC<ResultsScreenProps> = ({
     } finally {
       setDeleting(false);
       setConfirmDelete(false);
+    }
+  };
+
+  const canManageCloudPhoto = Boolean(
+    isPersisted &&
+      record.storageScope === 'cloud' &&
+      user &&
+      user.emailVerified &&
+      user.uid === record.ownerId,
+  );
+  const localPhotoSrc = record.imageDataUrl || record.thumbnailDataUrl || null;
+  const hasAnyPhotoSrc = Boolean(record.photoUrl || localPhotoSrc);
+
+  const handleRetryPhotoUpload = async () => {
+    if (!user || !canManageCloudPhoto) return;
+    setPhotoBusy(true);
+    setPhotoActionError(null);
+    setPhotoActionNotice(null);
+    setPhotoProgress(5);
+    try {
+      const result = await retryDetectionPhotoUpload(user, record, {
+        onProgress: (p) => setPhotoProgress(p),
+      });
+      if (result.error) {
+        setPhotoActionError(result.error.message);
+      } else {
+        onRecordUpdated?.(result.record);
+        setPhotoActionNotice('Photograph uploaded to cloud storage.');
+      }
+    } catch (err) {
+      setPhotoActionError(err instanceof Error ? err.message : 'Photo upload failed.');
+    } finally {
+      setPhotoBusy(false);
+      setPhotoProgress(null);
+    }
+  };
+
+  const handleCheckCloudPhoto = async () => {
+    if (!user || !canManageCloudPhoto) return;
+    setPhotoBusy(true);
+    setPhotoActionError(null);
+    setPhotoActionNotice(null);
+    try {
+      const res = await findAndLinkDetectionCloudPhoto(user, record);
+      if (res.found && res.url && res.fileId) {
+        onRecordUpdated?.({
+          ...record,
+          photoUrl: res.url,
+          photoFileId: res.fileId,
+          updatedAtMs: Date.now(),
+        });
+        setPhotoActionNotice('Found and linked cloud photograph.');
+      } else if (res.error) {
+        setPhotoActionError(res.error);
+      } else {
+        setPhotoActionNotice('No cloud copy found yet. Use Attach photo to upload it from your device.');
+      }
+    } catch (err) {
+      setPhotoActionError(err instanceof Error ? err.message : 'Could not check cloud storage.');
+    } finally {
+      setPhotoBusy(false);
+    }
+  };
+
+  const handleAttachPhotoFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !user || !canManageCloudPhoto) return;
+    setPhotoBusy(true);
+    setPhotoActionError(null);
+    setPhotoActionNotice(null);
+    setPhotoProgress(5);
+    try {
+      const prepared = await prepareImageFile(file);
+      const result = await attachDetectionPhoto({
+        user,
+        record,
+        imageDataUrl: prepared.dataUrl,
+        thumbnailDataUrl: prepared.thumbnailDataUrl,
+        savePhotoLocally: preferences.savePhotosLocally,
+        onProgress: (p) => setPhotoProgress(p),
+      });
+      if (result.error) {
+        setPhotoActionError(result.error.message);
+      } else {
+        onRecordUpdated?.(result.record);
+        setPhotoActionNotice('Photograph synced to cloud storage.');
+      }
+    } catch (err) {
+      setPhotoActionError(err instanceof Error ? err.message : 'Could not attach photograph.');
+    } finally {
+      setPhotoBusy(false);
+      setPhotoProgress(null);
     }
   };
 
@@ -351,7 +528,8 @@ export const ResultsScreen: React.FC<ResultsScreenProps> = ({
       <div className="grid grid-cols-1 gap-7 lg:grid-cols-12 items-start">
         <div className="space-y-4 lg:col-span-5 lg:sticky lg:top-24">
           <AnnotatedPhoto
-            src={record.imageDataUrl || record.thumbnailDataUrl}
+            photoUrl={record.photoUrl}
+            localPhotoDataUrl={localPhotoSrc}
             alt={activeAnimal ? `${activeAnimal.commonName} photograph` : 'Analyzed photograph'}
             animals={record.animals}
             selectedIndex={selectedIndex}
@@ -360,7 +538,73 @@ export const ResultsScreen: React.FC<ResultsScreenProps> = ({
             showConfidence={preferences.showConfidence}
           />
 
-          {record.animals.length > 0 && (record.imageDataUrl || record.thumbnailDataUrl) && (
+          {record.photoUrl && (
+            <p className="flex items-center gap-1.5 text-xs text-forest-800">
+              <CloudCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              Synced to cloud storage
+            </p>
+          )}
+
+          {canManageCloudPhoto && !record.photoUrl && (
+            <div className="rounded-2xl border border-[#FDE68A] bg-[#FFFBEB] p-4 text-xs text-[#78350F]">
+              <p className="leading-relaxed font-medium">
+                {localPhotoSrc
+                  ? 'Saved on this device only — not yet uploaded to cloud storage.'
+                  : 'No cloud photo is attached to this record yet. Upload the photo to view it across all your devices.'}
+              </p>
+              <div className="mt-3 flex flex-wrap gap-2">
+                {localPhotoSrc ? (
+                  <button
+                    type="button"
+                    disabled={photoBusy}
+                    onClick={() => void handleRetryPhotoUpload()}
+                    className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-forest-800 px-3 py-1.5 text-xs font-semibold text-white hover:bg-forest-900 disabled:opacity-55 whitespace-nowrap transition-colors"
+                  >
+                    <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                    {photoBusy && photoProgress !== null
+                      ? `Uploading ${photoProgress}%`
+                      : photoBusy
+                        ? 'Uploading…'
+                        : 'Retry upload'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={photoBusy}
+                    onClick={() => void handleCheckCloudPhoto()}
+                    className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#F59E0B]/40 bg-white px-3 py-1.5 text-xs font-semibold text-[#78350F] hover:bg-[#FEF3C7] disabled:opacity-55 whitespace-nowrap transition-colors"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${photoBusy ? 'animate-spin' : ''}`} aria-hidden="true" />
+                    Check cloud
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={photoBusy}
+                  onClick={() => attachInputRef.current?.click()}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-line bg-white px-3 py-1.5 text-xs font-semibold text-ink-900 hover:bg-forest-50 disabled:opacity-55 whitespace-nowrap transition-colors"
+                >
+                  <ImagePlus className="h-3.5 w-3.5" aria-hidden="true" />
+                  Attach photo
+                </button>
+                <input
+                  ref={attachInputRef}
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={(e) => void handleAttachPhotoFile(e)}
+                />
+              </div>
+              {photoActionError && (
+                <p className="mt-2.5 text-xs font-medium text-[#991B1B]">{photoActionError}</p>
+              )}
+              {photoActionNotice && !photoActionError && (
+                <p className="mt-2.5 text-xs font-medium text-[#166534]">{photoActionNotice}</p>
+              )}
+            </div>
+          )}
+
+          {record.animals.length > 0 && hasAnyPhotoSrc && (
             <div className="flex items-center justify-between gap-2 text-xs text-ink-500">
               <span>
                 {record.animals.length > 1
@@ -417,23 +661,57 @@ export const ResultsScreen: React.FC<ResultsScreenProps> = ({
               rows={3}
               maxLength={SCHEMA_LIMITS.userNotesMaxLength}
               value={notesDraft}
-              onChange={(e) => setNotesDraft(e.target.value)}
+              onChange={(e) => {
+                setNotesDraft(e.target.value);
+                if (notesSavedNotice) setNotesSavedNotice(false);
+                if (notesError) setNotesError(null);
+              }}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !savingNotes) {
+                  e.preventDefault();
+                  void handleSaveNotesClick();
+                }
+              }}
               placeholder="Add location, behavior, or sighting notes…"
               className="mt-2.5 w-full resize-y rounded-xl border border-line bg-forest-50/60 px-3.5 py-2.5 text-sm text-ink-900 placeholder:text-ink-400 focus:border-forest-700 focus:bg-white focus:outline-none"
             />
+            {notesError && (
+              <p
+                role="alert"
+                className="mt-2 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs leading-relaxed text-[#991B1B]"
+              >
+                {notesError}
+              </p>
+            )}
             <div className="mt-2.5 flex items-center justify-between gap-3">
-              <span className="text-xs text-ink-500 tabular-nums">
-                {notesSavedNotice
-                  ? 'Note saved'
-                  : `${notesDraft.length} / ${SCHEMA_LIMITS.userNotesMaxLength}`}
+              <span
+                role="status"
+                aria-live="polite"
+                className={`inline-flex items-center gap-1.5 text-xs tabular-nums ${
+                  notesSavedNotice ? 'font-medium text-forest-800' : 'text-ink-500'
+                }`}
+              >
+                {notesSavedNotice ? (
+                  <>
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    Saved
+                  </>
+                ) : savingNotes ? (
+                  'Saving to your account…'
+                ) : (
+                  `${notesDraft.length} / ${SCHEMA_LIMITS.userNotesMaxLength}`
+                )}
               </span>
               <button
                 type="button"
-                disabled={saving || (!notesDirty && isPersisted)}
+                disabled={savingNotes || (!notesDirty && isPersisted)}
                 onClick={() => void handleSaveNotesClick()}
-                className="min-h-[40px] rounded-xl bg-forest-800 px-4 py-1.5 text-xs font-semibold text-white hover:bg-forest-900 disabled:opacity-45 whitespace-nowrap transition-colors"
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-forest-800 px-4 py-1.5 text-xs font-semibold text-white hover:bg-forest-900 disabled:opacity-45 whitespace-nowrap transition-colors"
               >
-                Save note
+                {savingNotes && (
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                )}
+                {savingNotes ? 'Saving…' : notesError ? 'Retry save' : 'Save note'}
               </button>
             </div>
           </div>
@@ -656,43 +934,81 @@ export const ResultsScreen: React.FC<ResultsScreenProps> = ({
 
               {/* C. Habitat & Ecology */}
               <section className="rounded-2xl border border-line bg-white p-6 sm:p-7">
-                <h2 className="font-display text-xl font-semibold text-ink-900">
-                  Habitat and biology
-                </h2>
-                <dl className="mt-5 divide-y divide-line">
-                  <div className="pb-4">
-                    <dt className="text-xs font-medium text-ink-500">Natural habitat</dt>
-                    <dd className="mt-1 text-sm leading-relaxed text-ink-900">
-                      {activeAnimal.additionalInfo.naturalHabitat}
-                    </dd>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="font-display text-xl font-semibold text-ink-900">
+                    Habitat and biology
+                  </h2>
+                  {detailsLoading && (
+                    <span className="text-xs font-medium text-ink-500">Loading details…</span>
+                  )}
+                </div>
+                {detailsError && !detailsLoading && (
+                  <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#FDE68A] bg-[#FFFBEB] px-4 py-3 text-xs text-[#78350F]">
+                    <span>{detailsError}</span>
+                    {onRetryDetails && (
+                      <button
+                        type="button"
+                        onClick={onRetryDetails}
+                        className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-[#FDE68A] bg-white px-3 py-1 font-semibold text-[#78350F] hover:bg-[#FEF3C7] transition-colors"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                        Retry details
+                      </button>
+                    )}
                   </div>
-                  <div className="py-4">
-                    <dt className="text-xs font-medium text-ink-500">Geographic distribution</dt>
-                    <dd className="mt-1 text-sm leading-relaxed text-ink-900">
-                      {activeAnimal.additionalInfo.geographicDistribution}
-                    </dd>
+                )}
+                {detailsLoading && activeAnimal.identificationStatus === 'identified' ? (
+                  <div className="mt-5 space-y-4 animate-pulse" aria-busy="true" aria-label="Loading habitat and biology details">
+                    <div>
+                      <div className="h-3 w-24 rounded bg-forest-100" />
+                      <div className="mt-2 h-4 w-full rounded bg-forest-50" />
+                      <div className="mt-1.5 h-4 w-3/4 rounded bg-forest-50" />
+                    </div>
+                    <div className="border-t border-line pt-4">
+                      <div className="h-3 w-36 rounded bg-forest-100" />
+                      <div className="mt-2 h-4 w-5/6 rounded bg-forest-50" />
+                    </div>
+                    <div className="border-t border-line pt-4">
+                      <div className="h-3 w-16 rounded bg-forest-100" />
+                      <div className="mt-2 h-4 w-2/3 rounded bg-forest-50" />
+                    </div>
                   </div>
-                  <div className="py-4">
-                    <dt className="text-xs font-medium text-ink-500">Diet</dt>
-                    <dd className="mt-1 text-sm leading-relaxed text-ink-900">
-                      {activeAnimal.additionalInfo.diet}
-                    </dd>
-                  </div>
-                  {activeAnimal.additionalInfo.behaviour && (
-                    <div className="py-4">
-                      <dt className="text-xs font-medium text-ink-500">Behaviour</dt>
+                ) : (
+                  <dl className="mt-5 divide-y divide-line">
+                    <div className="pb-4">
+                      <dt className="text-xs font-medium text-ink-500">Natural habitat</dt>
                       <dd className="mt-1 text-sm leading-relaxed text-ink-900">
-                        {activeAnimal.additionalInfo.behaviour}
+                        {activeAnimal.additionalInfo.naturalHabitat}
                       </dd>
                     </div>
-                  )}
-                  <div className="pt-4">
-                    <dt className="text-xs font-medium text-ink-500">General characteristics</dt>
-                    <dd className="mt-1 text-sm leading-relaxed text-ink-900">
-                      {activeAnimal.additionalInfo.generalCharacteristics}
-                    </dd>
-                  </div>
-                </dl>
+                    <div className="py-4">
+                      <dt className="text-xs font-medium text-ink-500">Geographic distribution</dt>
+                      <dd className="mt-1 text-sm leading-relaxed text-ink-900">
+                        {activeAnimal.additionalInfo.geographicDistribution}
+                      </dd>
+                    </div>
+                    <div className="py-4">
+                      <dt className="text-xs font-medium text-ink-500">Diet</dt>
+                      <dd className="mt-1 text-sm leading-relaxed text-ink-900">
+                        {activeAnimal.additionalInfo.diet}
+                      </dd>
+                    </div>
+                    {activeAnimal.additionalInfo.behaviour && (
+                      <div className="py-4">
+                        <dt className="text-xs font-medium text-ink-500">Behaviour</dt>
+                        <dd className="mt-1 text-sm leading-relaxed text-ink-900">
+                          {activeAnimal.additionalInfo.behaviour}
+                        </dd>
+                      </div>
+                    )}
+                    <div className="pt-4">
+                      <dt className="text-xs font-medium text-ink-500">General characteristics</dt>
+                      <dd className="mt-1 text-sm leading-relaxed text-ink-900">
+                        {activeAnimal.additionalInfo.generalCharacteristics}
+                      </dd>
+                    </div>
+                  </dl>
+                )}
               </section>
 
               {/* C2. Verified Conservation Status & Protection */}
@@ -708,21 +1024,30 @@ export const ResultsScreen: React.FC<ResultsScreenProps> = ({
               />
 
               {/* D. Interesting Facts */}
-              {activeAnimal.additionalInfo.interestingFacts.length > 0 && (
+              {(activeAnimal.additionalInfo.interestingFacts.length > 0 ||
+                (detailsLoading && activeAnimal.identificationStatus === 'identified')) && (
                 <section className="rounded-2xl border border-line bg-white p-6 sm:p-7">
                   <h2 className="font-display text-xl font-semibold text-ink-900">
                     Interesting facts
                   </h2>
-                  <ol className="mt-4 divide-y divide-line">
-                    {activeAnimal.additionalInfo.interestingFacts.map((fact, idx) => (
-                      <li key={idx} className="flex gap-4 py-3.5 first:pt-0 last:pb-0">
-                        <span className="font-mono text-xs font-medium text-forest-800 tabular-nums pt-0.5 shrink-0">
-                          {String(idx + 1).padStart(2, '0')}.
-                        </span>
-                        <p className="text-sm leading-relaxed text-ink-900">{fact}</p>
-                      </li>
-                    ))}
-                  </ol>
+                  {detailsLoading && activeAnimal.additionalInfo.interestingFacts.length === 0 ? (
+                    <div className="mt-4 space-y-3 animate-pulse" aria-busy="true" aria-label="Loading interesting facts">
+                      <div className="h-4 w-full rounded bg-forest-50" />
+                      <div className="h-4 w-11/12 rounded bg-forest-50" />
+                      <div className="h-4 w-4/5 rounded bg-forest-50" />
+                    </div>
+                  ) : (
+                    <ol className="mt-4 divide-y divide-line">
+                      {activeAnimal.additionalInfo.interestingFacts.map((fact, idx) => (
+                        <li key={idx} className="flex gap-4 py-3.5 first:pt-0 last:pb-0">
+                          <span className="font-mono text-xs font-medium text-forest-800 tabular-nums pt-0.5 shrink-0">
+                            {String(idx + 1).padStart(2, '0')}.
+                          </span>
+                          <p className="text-sm leading-relaxed text-ink-900">{fact}</p>
+                        </li>
+                      ))}
+                    </ol>
+                  )}
                 </section>
               )}
 

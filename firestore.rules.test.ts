@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  isSafeDetectionPhotoUrl,
   isSafeHttpsUrl,
   isSafeSightingPhotoUrl,
   isValidDocumentId,
@@ -218,7 +219,43 @@ function runTests() {
     /allow list: if isVerifiedOwner\(userId\)\s*&& resource\.data\.ownerId == request\.auth\.uid;/,
   );
 
-  console.log(`All 23 security checks passed against ${path.basename(rulesPath)} and storage.rules.`);
+  // 24. DetectionRecord ImageKit photo URLs are strictly bound to owner UID and detection ID
+  assert.match(rules, /function isValidDetectionPhotoUrl\(url\)/);
+  assert.match(rules, /function isBoundDetectionPhotoUrl\(url, ownerUid, detectionId\)/);
+  assert.match(rules, /keys\.size\(\) >= 14\s*&& keys\.size\(\) <= 16/);
+  assert.match(
+    rules,
+    /isBoundDetectionPhotoUrl\(incoming\(\)\.photoUrl, userId, detectionId\)/,
+  );
+  assert.match(
+    rules,
+    /affectedKeys\(\)\.hasOnly\(\['photoUrl', 'photoFileId', 'hasLocalPhoto', 'updatedAt'\]\)/,
+  );
+  const validDetIkUrl =
+    'https://ik.imagekit.io/hxpuabtmw/faunexis/detections/alice_1/det_abc123_z9K2m.jpg?updatedAt=12345';
+  assert.equal(isSafeDetectionPhotoUrl(validDetIkUrl, 'alice_1', 'det_abc123'), true);
+  assert.equal(isSafeDetectionPhotoUrl(validDetIkUrl, 'bob_2', 'det_abc123'), false);
+  assert.equal(isSafeDetectionPhotoUrl(validDetIkUrl, 'alice_1', 'det_other'), false);
+  assert.equal(
+    isSafeDetectionPhotoUrl(
+      'https://ik.imagekit.io/hxpuabtmw/faunexis/sightings/alice_1/det_abc123.jpg',
+      'alice_1',
+      'det_abc123',
+    ),
+    false,
+  );
+  assert.equal(isSafeDetectionPhotoUrl('blob:https://example.com/123', 'alice_1', 'det_abc123'), false);
+  assert.equal(isSafeDetectionPhotoUrl('data:image/jpeg;base64,abc', 'alice_1', 'det_abc123'), false);
+  assert.equal(
+    isSafeDetectionPhotoUrl(
+      'https://ik.imagekit.io/hxpuabtmw/faunexis/detections/alice_1/det_abc123.evil.jpg',
+      'alice_1',
+      'det_abc123',
+    ),
+    false,
+  );
+
+  console.log(`All 24 security checks passed against ${path.basename(rulesPath)} and storage.rules.`);
 }
 
 runTests();

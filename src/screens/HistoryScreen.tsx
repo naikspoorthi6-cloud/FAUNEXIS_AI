@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Bookmark, ImageOff, ScanSearch, Search, Trash2, X } from 'lucide-react';
+import { Bookmark, ImageOff, RefreshCw, ScanSearch, Search, Trash2, X } from 'lucide-react';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { formatDetectionDate, getStatusTextClass } from '../lib/formatters';
 import {
@@ -17,6 +17,7 @@ interface HistoryScreenProps {
   onDeleteRecord: (record: DetectionRecord) => Promise<void>;
   onClearHistory: () => Promise<void>;
   onGoToUpload: () => void;
+  onRefreshHistory?: () => void;
 }
 
 export const HistoryScreen: React.FC<HistoryScreenProps> = ({
@@ -28,6 +29,7 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
   onDeleteRecord,
   onClearHistory,
   onGoToUpload,
+  onRefreshHistory,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [scopeFilter, setScopeFilter] = useState<'all' | 'saved'>('all');
@@ -103,16 +105,29 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
           </p>
         </div>
 
-        {records.length > 0 && (
-          <button
-            type="button"
-            onClick={() => setConfirmClear(true)}
-            className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-line bg-white px-4 py-2 text-sm font-medium text-ink-700 hover:border-[#FECACA] hover:text-[#991B1B] whitespace-nowrap transition-colors"
-          >
-            <Trash2 className="h-4 w-4" aria-hidden="true" />
-            Clear history
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2.5">
+          {onRefreshHistory && (
+            <button
+              type="button"
+              disabled={loading}
+              onClick={onRefreshHistory}
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-line bg-white px-4 py-2 text-sm font-medium text-ink-900 hover:bg-forest-50 disabled:opacity-50 whitespace-nowrap transition-colors"
+            >
+              <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
+              Refresh
+            </button>
+          )}
+          {records.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setConfirmClear(true)}
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-line bg-white px-4 py-2 text-sm font-medium text-ink-700 hover:border-[#FECACA] hover:text-[#991B1B] whitespace-nowrap transition-colors"
+            >
+              <Trash2 className="h-4 w-4" aria-hidden="true" />
+              Clear history
+            </button>
+          )}
+        </div>
       </div>
 
       {records.length > 0 && (
@@ -244,8 +259,9 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
       ) : (
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
           {filtered.map((rec) => {
-            const thumb = rec.thumbnailDataUrl || rec.imageDataUrl;
-            const broken = brokenThumbs[rec.id];
+            const thumb = rec.photoUrl || rec.thumbnailDataUrl || rec.imageDataUrl;
+            const brokenKey = `${rec.id}:${thumb || ''}`;
+            const broken = brokenThumbs[brokenKey];
             return (
               <article
                 key={rec.id}
@@ -260,14 +276,17 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
                     <img
                       src={thumb}
                       alt={rec.primaryName}
+                      loading="eager"
                       referrerPolicy="no-referrer"
-                      onError={() => setBrokenThumbs((prev) => ({ ...prev, [rec.id]: true }))}
+                      onError={() => setBrokenThumbs((prev) => ({ ...prev, [brokenKey]: true }))}
                       className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                     />
                   ) : (
                     <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 text-ink-400">
                       <ImageOff className="h-6 w-6" aria-hidden="true" />
-                      <span className="text-xs">No local photo</span>
+                      <span className="text-xs">
+                        {rec.storageScope === 'cloud' ? 'No cloud photo' : 'No local photo'}
+                      </span>
                     </div>
                   )}
                 </button>
