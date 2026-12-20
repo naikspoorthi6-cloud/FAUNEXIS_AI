@@ -170,24 +170,29 @@ export function formatFirestoreUserError(error: unknown): string {
 
 let connectionChecked = false;
 let connectionOnline = false;
+let inFlightConnectionCheck: Promise<boolean> | null = null;
 
-export async function testFirestoreConnection(forceRetry = false): Promise<boolean> {
-  if (connectionChecked && connectionOnline && !forceRetry) return true;
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    connectionChecked = false;
-    connectionOnline = false;
-    return false;
-  }
-  connectionChecked = true;
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+async function runConnectionProbe(forceRetry: boolean, attempt: number): Promise<boolean> {
   try {
-    if (forceRetry) {
+    if (forceRetry || attempt > 0) {
       await enableNetwork(db);
     }
     await getDocFromServer(doc(db, 'test', 'connection'));
+    connectionChecked = true;
     connectionOnline = true;
     return true;
   } catch (error) {
     if (isFirestoreOfflineError(error)) {
+      if (attempt === 0 && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+        await waitMs(1500);
+        return runConnectionProbe(true, 1);
+      }
       connectionChecked = false;
       connectionOnline = false;
       console.warn(
@@ -196,7 +201,27 @@ export async function testFirestoreConnection(forceRetry = false): Promise<boole
       return false;
     }
     // Permission denial on probe doc confirms reachable server with active default-deny rules
+    connectionChecked = true;
     connectionOnline = true;
     return true;
   }
+}
+
+export async function testFirestoreConnection(forceRetry = false): Promise<boolean> {
+  if (connectionChecked && connectionOnline && !forceRetry) return true;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    connectionChecked = false;
+    connectionOnline = false;
+    return false;
+  }
+  if (inFlightConnectionCheck && !forceRetry) {
+    return inFlightConnectionCheck;
+  }
+  const probe = runConnectionProbe(forceRetry, 0).finally(() => {
+    if (inFlightConnectionCheck === probe) {
+      inFlightConnectionCheck = null;
+    }
+  });
+  inFlightConnectionCheck = probe;
+  return probe;
 }

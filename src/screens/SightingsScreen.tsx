@@ -37,8 +37,10 @@ import {
 import { prepareImageFile } from '../lib/imageUtils';
 import {
   CONSERVATION_STATUS_META,
+  generateSafeId,
   getTodayIsoDate,
   isSensitiveConservationStatus,
+  obfuscateCoordinates,
   SCHEMA_LIMITS,
 } from '../lib/schemaLimits';
 import {
@@ -46,6 +48,7 @@ import {
   createSightingReport,
   deleteSightingReport,
   findAndLinkExistingCloudPhoto,
+  getSightingDuplicateKey,
   IMAGEKIT_KEYS_CONSOLE_URL,
   listAllSightingsForAdmin,
   listApprovedSightings,
@@ -185,6 +188,9 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
   const recoveryAttemptedKeyRef = useRef<string | null>(null);
   const approvedReqIdRef = useRef(0);
   const adminReqIdRef = useRef(0);
+  const submittingRef = useRef(false);
+  const modBusyRef = useRef<string | null>(null);
+  const draftSubmissionIdRef = useRef<string | null>(null);
   const lastAutoRefreshRef = useRef(0);
   const onRefreshMySightingsRef = useRef(onRefreshMySightings);
   onRefreshMySightingsRef.current = onRefreshMySightings;
@@ -551,6 +557,7 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
     setThumbDataUrl(null);
     setLocationSuggestions([]);
     setLocationError(null);
+    draftSubmissionIdRef.current = null;
   };
 
   const applyUpdatedSighting = (updated: SightingReport, prevStatus?: SightingModerationStatus) => {
@@ -570,7 +577,7 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (submitting || !user || !user.emailVerified) return;
+    if (submittingRef.current || submitting || !user || !user.emailVerified) return;
     if (pickedLat === null || pickedLng === null) {
       setBanner({
         tone: 'error',
@@ -578,13 +585,44 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
       });
       return;
     }
+
+    const previewCoords = obfuscateCoordinates(pickedLat, pickedLng, effectiveSensitive);
+    const candidateKey = getSightingDuplicateKey({
+      reporterId: user.uid,
+      animalName,
+      scientificName: scientificName.trim() || null,
+      sightingDate,
+      generalLocation,
+      description,
+      publicLat: previewCoords.publicLat,
+      publicLng: previewCoords.publicLng,
+      locationObfuscated: previewCoords.locationObfuscated,
+    });
+    const existingDuplicate = mySightings.find(
+      (s) => s.moderationStatus !== 'rejected' && getSightingDuplicateKey(s) === candidateKey,
+    );
+    if (existingDuplicate) {
+      setBanner({
+        tone: 'info',
+        text: `You already submitted this sighting (${existingDuplicate.animalName}, ${formatIsoDate(existingDuplicate.sightingDate)} — ${existingDuplicate.moderationStatus}). Check My reports to view or update it.`,
+      });
+      return;
+    }
+
+    if (!draftSubmissionIdRef.current) {
+      draftSubmissionIdRef.current = generateSafeId('sgt');
+    }
+    const submissionId = draftSubmissionIdRef.current;
+
     const hadPhoto = Boolean(photoDataUrl);
+    submittingRef.current = true;
     setSubmitting(true);
     setSubmitProgress(hadPhoto ? 0 : null);
     setBanner(null);
     try {
       const { report, photoUploadedToCloud, photoUploadError } = await createSightingReport({
         user,
+        submissionId,
         input: {
           animalName,
           scientificName: scientificName.trim() || null,
@@ -600,7 +638,7 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
         thumbnailDataUrl: thumbDataUrl,
         onUploadProgress: (pct) => setSubmitProgress(pct),
       });
-      onMySightingsChange((prev) => [report, ...prev]);
+      onMySightingsChange((prev) => [report, ...prev.filter((s) => s.id !== report.id)]);
       resetReportForm();
       setTab('mine');
       const privacyNote = report.locationObfuscated
@@ -631,6 +669,7 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
     } catch (err) {
       setBanner({ tone: 'error', text: formatFirestoreUserError(err) });
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
       setSubmitProgress(null);
     }
@@ -999,7 +1038,8 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
   };
 
   const handleModerate = async (item: SightingReport, decision: SightingModerationStatus) => {
-    if (!user || !isAdmin) return;
+    if (!user || !isAdmin || modBusyRef.current) return;
+    modBusyRef.current = item.id;
     setModBusyId(item.id);
     setBanner(null);
     try {
@@ -1020,6 +1060,7 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
     } catch (err) {
       setBanner({ tone: 'error', text: formatFirestoreUserError(err) });
     } finally {
+      modBusyRef.current = null;
       setModBusyId(null);
     }
   };
@@ -1043,6 +1084,22 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
   };
 
   const pendingAdminCount = adminList.filter((s) => s.moderationStatus === 'pending').length;
+  const duplicateAdminIds = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const s of adminList) {
+      if (s.moderationStatus === 'rejected') continue;
+      const key = getSightingDuplicateKey(s);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    const ids = new Set<string>();
+    for (const s of adminList) {
+      if (s.moderationStatus === 'rejected') continue;
+      if ((counts.get(getSightingDuplicateKey(s)) ?? 0) > 1) {
+        ids.add(s.id);
+      }
+    }
+    return ids;
+  }, [adminList]);
   const visibleAdminList =
     adminFilter === 'all'
       ? adminList
@@ -1992,6 +2049,14 @@ export const SightingsScreen: React.FC<SightingsScreenProps> = ({
                             {mod.label}
                           </span>
                         </div>
+                        {duplicateAdminIds.has(item.id) && (
+                          <div className="flex items-start gap-2 rounded-xl border border-[#FDE68A] bg-[#FFFBEB] px-3 py-2 text-xs text-[#78350F]">
+                            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>
+                              Possible duplicate submission matching another active report from this user. Review and delete the extra copy if unneeded.
+                            </span>
+                          </div>
+                        )}
                         <p className="text-xs text-ink-500">
                           Reporter: {item.reporterName} · Observed {formatIsoDate(item.sightingDate)} ·{' '}
                           {item.generalLocation}

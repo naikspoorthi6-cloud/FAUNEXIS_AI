@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Camera,
@@ -6,11 +6,18 @@ import {
   Loader2,
   RefreshCw,
   ScanSearch,
+  SwitchCamera,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
-import { prepareImageFile, type PreparedImage } from '../lib/imageUtils';
+import {
+  captureVideoFrame,
+  ensureImageHash,
+  prepareImageFile,
+  type PreparedImage,
+} from '../lib/imageUtils';
 import type { AnalysisErrorCategory, AnalysisErrorState } from '../types/faunexis';
 
 interface UploadScreenProps {
@@ -56,11 +63,136 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
   const isOnline = useOnlineStatus();
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const cameraSessionRef = useRef(0);
   const [fileError, setFileError] = useState<string | null>(null);
   const [preparing, setPreparing] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [stageIndex, setStageIndex] = useState(0);
   const [cooldownSec, setCooldownSec] = useState(0);
+  const [cameraOpen, setCameraOpen] = useState(false);
+  const [cameraStarting, setCameraStarting] = useState(false);
+  const [cameraReady, setCameraReady] = useState(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
+  const [cameraRetryNonce, setCameraRetryNonce] = useState(0);
+
+  const stopCameraStream = useCallback(() => {
+    cameraSessionRef.current += 1;
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setCameraReady(false);
+    setCameraStarting(false);
+  }, []);
+
+  const closeCamera = useCallback(() => {
+    stopCameraStream();
+    setCameraError(null);
+    setCameraOpen(false);
+  }, [stopCameraStream]);
+
+  useEffect(() => {
+    if (!cameraOpen) return;
+    let active = true;
+    const sessionId = ++cameraSessionRef.current;
+
+    const startStream = async () => {
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
+      }
+      if (videoRef.current) {
+        videoRef.current.srcObject = null;
+      }
+      setCameraReady(false);
+      setCameraError(null);
+      setCameraStarting(true);
+
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        setCameraStarting(false);
+        setCameraError(
+          'Live camera capture is not supported in this browser. Use the file picker fallback below.',
+        );
+        return;
+      }
+
+      try {
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: facingMode },
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+            },
+            audio: false,
+          });
+        } catch {
+          // Fall back when the requested facingMode is unavailable (e.g. desktop webcam)
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: true,
+            audio: false,
+          });
+        }
+
+        if (!active || sessionId !== cameraSessionRef.current) {
+          stream.getTracks().forEach((track) => track.stop());
+          return;
+        }
+
+        streamRef.current = stream;
+        const video = videoRef.current;
+        if (video) {
+          video.srcObject = stream;
+          await video.play();
+        }
+        if (!active || sessionId !== cameraSessionRef.current) {
+          stream.getTracks().forEach((track) => track.stop());
+          return;
+        }
+        setCameraReady(true);
+      } catch (err) {
+        if (!active || sessionId !== cameraSessionRef.current) return;
+        const domErr = err as DOMException;
+        if (domErr?.name === 'NotAllowedError' || domErr?.name === 'PermissionDeniedError') {
+          setCameraError(
+            'Camera permission was denied. Allow camera access in your browser settings and try again, or use the file picker fallback below.',
+          );
+        } else if (domErr?.name === 'NotFoundError' || domErr?.name === 'DevicesNotFoundError') {
+          setCameraError(
+            'No camera was detected on this device. You can upload a photograph from your gallery instead.',
+          );
+        } else {
+          setCameraError(
+            'Could not start the camera. Close other apps using it and retry, or use the file picker fallback below.',
+          );
+        }
+      } finally {
+        if (active && sessionId === cameraSessionRef.current) {
+          setCameraStarting(false);
+        }
+      }
+    };
+
+    void startStream();
+
+    return () => {
+      active = false;
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
+      }
+      if (videoRef.current) {
+        videoRef.current.srcObject = null;
+      }
+    };
+  }, [cameraOpen, facingMode, cameraRetryNonce]);
 
   useEffect(() => {
     const retryAt = analysisError?.retryAtMs;
@@ -90,6 +222,7 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
 
   const handleFile = async (file: File | undefined) => {
     if (!file) return;
+    closeCamera();
     setFileError(null);
     setPreparing(true);
     try {
@@ -97,6 +230,33 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
       onSelectImage(prepared);
     } catch (err) {
       setFileError(err instanceof Error ? err.message : 'Could not read that image.');
+    } finally {
+      setPreparing(false);
+    }
+  };
+
+  const handleOpenCamera = () => {
+    setFileError(null);
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      cameraInputRef.current?.click();
+      return;
+    }
+    setCameraError(null);
+    setCameraOpen(true);
+  };
+
+  const handleCapturePhoto = async () => {
+    const video = videoRef.current;
+    if (!video || !cameraReady) return;
+    setFileError(null);
+    setPreparing(true);
+    try {
+      const captured = captureVideoFrame(video);
+      await ensureImageHash(captured);
+      closeCamera();
+      onSelectImage(captured);
+    } catch (err) {
+      setCameraError(err instanceof Error ? err.message : 'Could not capture a photograph.');
     } finally {
       setPreparing(false);
     }
@@ -155,8 +315,88 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
         className="hidden"
       />
 
-      {/* Upload Dropzone or Preview */}
-      {!pendingImage ? (
+      {/* Upload Dropzone, Camera Capture, or Preview */}
+      {!pendingImage && cameraOpen ? (
+        <div className="overflow-hidden rounded-3xl border border-line bg-white">
+          <div className="relative aspect-[4/3] w-full overflow-hidden bg-forest-950 sm:aspect-[16/10]">
+            <video
+              ref={videoRef}
+              autoPlay
+              playsInline
+              muted
+              className="h-full w-full object-cover"
+            />
+            {cameraStarting && !cameraError && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-forest-950/80 px-6 text-center text-white">
+                <Loader2 className="h-6 w-6 animate-spin" aria-hidden="true" />
+                <p className="text-sm font-medium">Starting camera…</p>
+              </div>
+            )}
+            {cameraError && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-forest-950/95 px-6 text-center text-white">
+                <AlertCircle className="h-7 w-7 text-[#FDE68A]" aria-hidden="true" />
+                <p className="max-w-md text-sm leading-relaxed text-white/90">{cameraError}</p>
+                <div className="mt-1 flex flex-wrap items-center justify-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCameraError(null);
+                      setCameraRetryNonce((prev) => prev + 1);
+                    }}
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-white px-4 py-2 text-xs font-semibold text-ink-900 hover:bg-forest-50 transition-colors"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    Retry camera
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => cameraInputRef.current?.click()}
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-white/30 bg-white/10 px-4 py-2 text-xs font-semibold text-white hover:bg-white/20 transition-colors"
+                  >
+                    <ImagePlus className="h-3.5 w-3.5" aria-hidden="true" />
+                    Use device picker
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-5">
+            <button
+              type="button"
+              disabled={!cameraReady || preparing}
+              onClick={() => void handleCapturePhoto()}
+              className="inline-flex min-h-[48px] flex-1 items-center justify-center gap-2 rounded-xl bg-forest-800 px-5 py-2.5 text-sm font-semibold text-white hover:bg-forest-900 disabled:opacity-50 whitespace-nowrap transition-colors"
+            >
+              {preparing ? (
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <Camera className="h-4 w-4" aria-hidden="true" />
+              )}
+              {preparing ? 'Capturing…' : 'Capture photograph'}
+            </button>
+            <div className="flex gap-2.5">
+              <button
+                type="button"
+                disabled={cameraStarting || preparing}
+                onClick={() => setFacingMode((prev) => (prev === 'environment' ? 'user' : 'environment'))}
+                className="inline-flex min-h-[48px] flex-1 items-center justify-center gap-1.5 rounded-xl border border-line bg-white px-4 py-2.5 text-sm font-medium text-ink-900 hover:bg-forest-50 disabled:opacity-50 whitespace-nowrap transition-colors sm:flex-initial"
+              >
+                <SwitchCamera className="h-4 w-4" aria-hidden="true" />
+                Switch
+              </button>
+              <button
+                type="button"
+                onClick={closeCamera}
+                className="inline-flex min-h-[48px] flex-1 items-center justify-center gap-1.5 rounded-xl border border-line bg-white px-4 py-2.5 text-sm font-medium text-ink-700 hover:bg-forest-50 whitespace-nowrap transition-colors sm:flex-initial"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : !pendingImage ? (
         <div
           onDragOver={(e) => {
             e.preventDefault();
@@ -195,7 +435,7 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
             <button
               type="button"
               disabled={preparing}
-              onClick={() => cameraInputRef.current?.click()}
+              onClick={handleOpenCamera}
               className="inline-flex min-h-[48px] flex-1 items-center justify-center gap-2 rounded-xl border border-line bg-white px-5 py-2.5 text-sm font-semibold text-ink-900 hover:bg-forest-50 disabled:opacity-50 whitespace-nowrap transition-colors"
             >
               <Camera className="h-4 w-4" aria-hidden="true" />

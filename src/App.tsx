@@ -182,6 +182,27 @@ function FaunexisApp() {
     }
   }, [isOnline, cloudOffline, handleRetryCloud]);
 
+  // If Firestore timed out transiently while the browser reports online, perform one quiet retry
+  const autoCloudRetryDoneRef = useRef(false);
+  useEffect(() => {
+    if (!cloudOffline) {
+      autoCloudRetryDoneRef.current = false;
+      return;
+    }
+    if (!isOnline || autoCloudRetryDoneRef.current) return;
+    autoCloudRetryDoneRef.current = true;
+    const timer = window.setTimeout(() => {
+      void testFirestoreConnection(true).then((reachable) => {
+        if (reachable) {
+          setCloudOffline(false);
+          setNotice(null);
+          setHydrateTick((t) => t + 1);
+        }
+      });
+    }, 15_000);
+    return () => window.clearTimeout(timer);
+  }, [cloudOffline, isOnline]);
+
   // Load user preferences & detection history whenever verified auth state changes
   const uid = user?.uid ?? null;
   const emailVerified = Boolean(user?.emailVerified);

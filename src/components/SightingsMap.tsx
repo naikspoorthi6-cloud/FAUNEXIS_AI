@@ -10,6 +10,7 @@ import {
 import { AlertCircle, Calendar, ImagePlus, Loader2, MapPin, Search, ShieldCheck, Upload, X } from 'lucide-react';
 import { formatIsoDate, getConservationTone } from '../lib/formatters';
 import { CONSERVATION_STATUS_META } from '../lib/schemaLimits';
+import { dedupeApprovedSightings } from '../lib/sightingsService';
 import type { SightingReport } from '../types/faunexis';
 import { SightingPhoto } from './SightingPhoto';
 
@@ -244,7 +245,7 @@ export const SightingsMap: React.FC<SightingsMapProps> = ({
 
   const filtered = useMemo(() => {
     const q = speciesQuery.trim().toLowerCase();
-    return sightings.filter((item) => {
+    return dedupeApprovedSightings(sightings).filter((item) => {
       if (onlyProtected && !item.locationObfuscated) return false;
       if (dateFrom && item.sightingDate < dateFrom) return false;
       if (dateTo && item.sightingDate > dateTo) return false;
@@ -661,19 +662,27 @@ export const SightingsMap: React.FC<SightingsMapProps> = ({
               <button
                 key={item.id}
                 type="button"
+                aria-pressed={active}
                 onClick={() => setSelectedId(item.id)}
                 className={`group flex flex-col overflow-hidden rounded-2xl border bg-white text-left transition-colors ${
                   active ? 'border-forest-800 ring-1 ring-forest-800' : 'border-line hover:border-forest-700/50'
                 }`}
               >
-                <SightingPhoto
-                  photoUrl={item.photoUrl}
-                  localPhotoDataUrl={item.localPhotoDataUrl}
-                  alt={item.animalName}
-                  compact
-                  className="aspect-4/3 w-full"
-                  imgClassName="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-                />
+                <div className="relative w-full">
+                  <SightingPhoto
+                    photoUrl={item.photoUrl}
+                    localPhotoDataUrl={item.localPhotoDataUrl}
+                    alt={item.animalName}
+                    compact
+                    className="aspect-4/3 w-full"
+                    imgClassName="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                  />
+                  {active && (
+                    <span className="pointer-events-none absolute left-2.5 top-2.5 inline-flex items-center rounded-md bg-forest-800/95 px-2 py-0.5 text-[11px] font-semibold tracking-wide text-white shadow-sm">
+                      Selected
+                    </span>
+                  )}
+                </div>
                 <div className="p-3.5">
                   <p className="text-sm font-semibold text-ink-900 truncate">{item.animalName}</p>
                   <p className="mt-1 text-xs text-ink-500 truncate">

@@ -711,13 +711,14 @@ export async function createSightingReport(params: {
   input: CreateSightingInput;
   imageDataUrl?: string | null;
   thumbnailDataUrl?: string | null;
+  submissionId?: string | null;
   onUploadProgress?: (percent: number) => void;
 }): Promise<{
   report: SightingReport;
   photoUploadedToCloud: boolean;
   photoUploadError: StorageUploadError | null;
 }> {
-  const { user, input, imageDataUrl, thumbnailDataUrl, onUploadProgress } = params;
+  const { user, input, imageDataUrl, thumbnailDataUrl, submissionId, onUploadProgress } = params;
   if (!user.emailVerified) {
     throw new Error('Please sign in with a verified Google account to submit a wildlife sighting.');
   }
@@ -754,7 +755,11 @@ export async function createSightingReport(params: {
   await ensureUserProfile(user);
 
   const coords = obfuscateCoordinates(input.lat, input.lng, isSensitive);
-  const id = generateSafeId('sgt');
+  const validSubmissionId =
+    typeof submissionId === 'string' && /^sgt_[a-zA-Z0-9_\-]{4,120}$/.test(submissionId)
+      ? submissionId
+      : null;
+  const id = validSubmissionId ?? generateSafeId('sgt');
 
   let hasLocalPhoto = false;
   if (imageDataUrl) {
@@ -1323,6 +1328,78 @@ export async function recoverLocalSightingPhotos(params: {
   return { recovered, lastError };
 }
 
+function normalizeKeyPart(val: string | null | undefined): string {
+  return (val ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+export function getSightingDuplicateKey(item: {
+  reporterId: string;
+  animalName: string;
+  scientificName?: string | null;
+  sightingDate: string;
+  generalLocation: string;
+  description?: string;
+  publicLat: number;
+  publicLng: number;
+  locationObfuscated?: boolean;
+}): string {
+  return [
+    item.reporterId,
+    normalizeKeyPart(item.animalName),
+    normalizeKeyPart(item.scientificName),
+    item.sightingDate,
+    normalizeKeyPart(item.generalLocation),
+    normalizeKeyPart(item.description),
+    item.publicLat.toFixed(3),
+    item.publicLng.toFixed(3),
+    item.locationObfuscated ? '1' : '0',
+  ].join('|');
+}
+
+function pickPreferredSighting(a: SightingReport, b: SightingReport): SightingReport {
+  const aHasPhoto = Boolean(a.photoUrl);
+  const bHasPhoto = Boolean(b.photoUrl);
+  if (aHasPhoto !== bHasPhoto) return aHasPhoto ? a : b;
+  const aHasLocal = Boolean(a.localPhotoDataUrl);
+  const bHasLocal = Boolean(b.localPhotoDataUrl);
+  if (aHasLocal !== bHasLocal) return aHasLocal ? a : b;
+  if (a.updatedAtMs !== b.updatedAtMs) return a.updatedAtMs > b.updatedAtMs ? a : b;
+  return a.createdAtMs >= b.createdAtMs ? a : b;
+}
+
+export function dedupeSightingsById(items: SightingReport[]): SightingReport[] {
+  const byId = new Map<string, SightingReport>();
+  for (const item of items) {
+    const existing = byId.get(item.id);
+    if (!existing) {
+      byId.set(item.id, item);
+    } else {
+      byId.set(item.id, pickPreferredSighting(existing, item));
+    }
+  }
+  return Array.from(byId.values());
+}
+
+/**
+ * Collapses exact duplicate approved sightings submitted by the same reporter
+ * (e.g., from a double-click before idempotent submission guards were added),
+ * while preserving the entry with a cloud photograph and latest update time.
+ */
+export function dedupeApprovedSightings(items: SightingReport[]): SightingReport[] {
+  const byId = dedupeSightingsById(items);
+  const byContent = new Map<string, SightingReport>();
+  for (const item of byId) {
+    const key = getSightingDuplicateKey(item);
+    const existing = byContent.get(key);
+    if (!existing) {
+      byContent.set(key, item);
+    } else {
+      byContent.set(key, pickPreferredSighting(existing, item));
+    }
+  }
+  return Array.from(byContent.values());
+}
+
 function sortSightingsNewest(items: SightingReport[]): SightingReport[] {
   return items.sort((a, b) => {
     const dateDiff = b.sightingDate.localeCompare(a.sightingDate);
@@ -1367,7 +1444,7 @@ export async function listApprovedSightings(currentUserUid?: string | null): Pro
         local?.imageDataUrl || local?.thumbnailDataUrl || null,
       );
     });
-    return sortSightingsNewest(items);
+    return sortSightingsNewest(dedupeSightingsById(items));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'sightings');
   }
@@ -1391,7 +1468,7 @@ export async function listMySightings(user: User): Promise<SightingReport[]> {
         local?.imageDataUrl || local?.thumbnailDataUrl || null,
       );
     });
-    return items.sort((a, b) => b.createdAtMs - a.createdAtMs);
+    return dedupeSightingsById(items).sort((a, b) => b.createdAtMs - a.createdAtMs);
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'sightings');
   }
@@ -1417,7 +1494,7 @@ export async function listAllSightingsForAdmin(currentUserUid?: string | null): 
       approved: 1,
       rejected: 2,
     };
-    return items.sort((a, b) => {
+    return dedupeSightingsById(items).sort((a, b) => {
       const diff = order[a.moderationStatus] - order[b.moderationStatus];
       if (diff !== 0) return diff;
       return b.createdAtMs - a.createdAtMs;
