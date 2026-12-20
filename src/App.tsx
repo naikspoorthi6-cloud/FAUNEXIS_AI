@@ -16,7 +16,7 @@ import {
   updateCachedAnimalAnalysis,
 } from './lib/api';
 import {
-  ADMIN_BOOTSTRAP_EMAIL,
+  isBootstrapAdminEmail,
   auth,
   formatFirestoreUserError,
   googleProvider,
@@ -245,9 +245,17 @@ function FaunexisApp() {
           setCloudOffline(true);
           setPreferences(loadLocalPreferences());
           if (currentUser) {
-            const isBootstrapAdmin =
-              currentUser.email?.toLowerCase() === ADMIN_BOOTSTRAP_EMAIL.toLowerCase();
-            setIsAdmin(Boolean(isBootstrapAdmin));
+            const isBootstrapAdmin = isBootstrapAdminEmail(currentUser.email);
+            let hasAdminClaim = false;
+            if (!isBootstrapAdmin) {
+              try {
+                const tokenResult = await currentUser.getIdTokenResult();
+                hasAdminClaim = tokenResult.claims.admin === true;
+              } catch {
+                hasAdminClaim = false;
+              }
+            }
+            setIsAdmin(Boolean(isBootstrapAdmin || hasAdminClaim));
           }
           // Fall back to local IndexedDB scans so the user keeps access to device history offline
           try {

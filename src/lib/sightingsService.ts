@@ -26,7 +26,8 @@ import type {
   SightingReport,
 } from '../types/faunexis';
 import {
-  ADMIN_BOOTSTRAP_EMAIL,
+  isBootstrapAdminEmail,
+  auth,
   db,
   FIREBASE_PROJECT_ID,
   FIREBASE_STORAGE_BUCKET,
@@ -86,12 +87,27 @@ const STORAGE_INACTIVITY_TIMEOUT_MS = 35_000;
 const BUCKET_PROBE_TIMEOUT_MS = 10_000;
 const STORAGE_STATUS_CACHE_MS = 60_000;
 
-let cachedStorageStatus: { fetchedAtMs: number; status: CloudStorageStatus } | null = null;
+let cachedStorageStatus: { fetchedAtMs: number; authed: boolean; status: CloudStorageStatus } | null = null;
 
 export async function getCloudStorageStatus(forceRefresh = false): Promise<CloudStorageStatus | null> {
   if (typeof fetch !== 'function') return null;
+  let authHeader: string | null = null;
+  if (auth.currentUser) {
+    try {
+      const token = await auth.currentUser.getIdToken();
+      if (token) authHeader = `Bearer ${token}`;
+    } catch {
+      authHeader = null;
+    }
+  }
+  const authed = Boolean(authHeader);
   const now = Date.now();
-  if (cachedStorageStatus && !forceRefresh && now - cachedStorageStatus.fetchedAtMs < STORAGE_STATUS_CACHE_MS) {
+  if (
+    cachedStorageStatus &&
+    !forceRefresh &&
+    cachedStorageStatus.authed === authed &&
+    now - cachedStorageStatus.fetchedAtMs < STORAGE_STATUS_CACHE_MS
+  ) {
     return cachedStorageStatus.status;
   }
   const controller = new AbortController();
@@ -100,6 +116,7 @@ export async function getCloudStorageStatus(forceRefresh = false): Promise<Cloud
     const res = await fetch(`/api/storage-status${forceRefresh ? '?refresh=1' : ''}`, {
       method: 'GET',
       cache: 'no-store',
+      headers: authHeader ? { Authorization: authHeader } : undefined,
       signal: controller.signal,
     });
     if (!res.ok) return null;
@@ -115,7 +132,7 @@ export async function getCloudStorageStatus(forceRefresh = false): Promise<Cloud
       firebaseBucket: typeof data.firebaseBucket === 'string' ? data.firebaseBucket : FIREBASE_STORAGE_BUCKET,
       firebaseHttpStatus: typeof data.firebaseHttpStatus === 'number' ? data.firebaseHttpStatus : null,
     };
-    cachedStorageStatus = { fetchedAtMs: now, status };
+    cachedStorageStatus = { fetchedAtMs: now, authed, status };
     return status;
   } catch {
     return null;
@@ -199,8 +216,16 @@ function mapDocToSighting(
 
 export async function checkIsAdmin(user: User | null): Promise<boolean> {
   if (!user || !user.emailVerified) return false;
-  if (user.email && user.email.toLowerCase() === ADMIN_BOOTSTRAP_EMAIL.toLowerCase()) {
+  if (isBootstrapAdminEmail(user.email)) {
     return true;
+  }
+  try {
+    const tokenResult = await user.getIdTokenResult();
+    if (tokenResult.claims.admin === true) {
+      return true;
+    }
+  } catch {
+    // Fall through to Firestore /admins check if token claims cannot be read
   }
   try {
     const snap = await getDoc(doc(db, 'admins', user.uid));
@@ -651,7 +676,7 @@ export async function uploadSightingPhoto(
         provider: useImageKit ? 'imagekit' : 'firebase',
         sightingId,
         bucket: useImageKit ? 'imagekit' : FIREBASE_STORAGE_BUCKET,
-        storagePath,
+        storagePath: storagePath.replace(/^sightings\/[^/]+\//, 'sightings/<uid>/'),
         code: classified.code,
         rawCode: classified.rawCode ?? null,
         httpStatus: classified.httpStatus ?? null,

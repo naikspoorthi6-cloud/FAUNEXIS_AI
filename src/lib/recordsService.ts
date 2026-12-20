@@ -1122,13 +1122,13 @@ async function runGuestSync(user: User): Promise<SyncGuestResult> {
         reason = `Missing or insufficient permissions (profile=${profileServer}, verified=${tokVerified}, check=${jsCheck}, status=${payload.status}, count=${payload.animalCount}).`;
       }
       lastError = reason;
-      console.error(`Could not sync local record users/${user.uid}/detections/${targetId}:`, {
+      console.error(`Could not sync local record ${targetId}:`, {
         error: rawMsg,
         reason,
-        uid: user.uid,
-        email: user.email,
+        signedIn: Boolean(user.uid),
         emailVerified: user.emailVerified,
-        payload,
+        status: payload.status,
+        animalCount: payload.animalCount,
       });
     }
   }

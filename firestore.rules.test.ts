@@ -255,7 +255,21 @@ function runTests() {
     false,
   );
 
-  console.log(`All 24 security checks passed against ${path.basename(rulesPath)} and storage.rules.`);
+  // 25. Consistent, null-safe admin authorization across firestore.rules and storage.rules (old admin removed)
+  const fsAdminBlock = /function isAdmin\(\)\s*\{[\s\S]*?\}/.exec(rules)?.[0] ?? '';
+  assert.match(fsAdminBlock, /isVerifiedUser\(\)/);
+  assert.match(fsAdminBlock, /'email' in request\.auth\.token && request\.auth\.token\.email\.lower\(\) == 'tech\.operations123@gmail\.com'/);
+  assert.equal(/naikspoorthi6@gmail\.com/i.test(rules), false, 'old admin email must not remain in firestore.rules');
+  assert.match(fsAdminBlock, /request\.auth\.token\.get\('admin', false\) == true/);
+  assert.match(fsAdminBlock, /exists\(\/databases\/\$\(database\)\/documents\/admins\/\$\(request\.auth\.uid\)\)/);
+
+  const storageAdminBlock = /function isAdmin\(\)\s*\{[\s\S]*?\}/.exec(storageRules)?.[0] ?? '';
+  assert.match(storageAdminBlock, /isVerifiedUser\(\)/);
+  assert.match(storageAdminBlock, /'email' in request\.auth\.token && request\.auth\.token\.email\.lower\(\) == 'tech\.operations123@gmail\.com'/);
+  assert.equal(/naikspoorthi6@gmail\.com/i.test(storageRules), false, 'old admin email must not remain in storage.rules');
+  assert.match(storageAdminBlock, /request\.auth\.token\.get\('admin', false\) == true/);
+
+  console.log(`All 25 security checks passed against ${path.basename(rulesPath)} and storage.rules.`);
 }
 
 runTests();

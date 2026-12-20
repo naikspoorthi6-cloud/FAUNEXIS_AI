@@ -58,7 +58,13 @@ export const FIRESTORE_DATABASE_ID = firebaseConfig.firestoreDatabaseId;
 export const FIREBASE_STORAGE_BUCKET = (firebaseConfig.storageBucket || '').trim();
 export const FIREBASE_STORAGE_CONSOLE_URL = `https://console.firebase.google.com/project/${FIREBASE_PROJECT_ID}/storage`;
 export const FIREBASE_STORAGE_RULES_CONSOLE_URL = `https://console.firebase.google.com/project/${FIREBASE_PROJECT_ID}/storage/rules`;
-export const ADMIN_BOOTSTRAP_EMAIL = 'naikspoorthi6@gmail.com';
+export const ADMIN_BOOTSTRAP_EMAIL = 'tech.operations123@gmail.com';
+export const ADMIN_BOOTSTRAP_EMAILS = [ADMIN_BOOTSTRAP_EMAIL] as const;
+export function isBootstrapAdminEmail(email: string | null | undefined): boolean {
+  if (!email) return false;
+  const normalized = email.trim().toLowerCase();
+  return ADMIN_BOOTSTRAP_EMAILS.some((entry) => entry.toLowerCase() === normalized);
+}
 
 export const db = createFirestoreInstance();
 export const auth = getAuth(app);
@@ -85,15 +91,11 @@ export interface FirestoreErrorInfo {
   operationType: OperationType;
   path: string | null;
   authInfo: {
-    userId?: string | null;
-    email?: string | null;
+    signedIn: boolean;
     emailVerified?: boolean | null;
     isAnonymous?: boolean | null;
     tenantId?: string | null;
-    providerInfo?: {
-      providerId?: string | null;
-      email?: string | null;
-    }[];
+    providers?: string[];
   };
 }
 
@@ -126,16 +128,11 @@ export function handleFirestoreError(
     operationType,
     path,
     authInfo: {
-      userId: auth.currentUser?.uid ?? null,
-      email: auth.currentUser?.email ?? null,
+      signedIn: Boolean(auth.currentUser),
       emailVerified: auth.currentUser?.emailVerified ?? null,
       isAnonymous: auth.currentUser?.isAnonymous ?? null,
       tenantId: auth.currentUser?.tenantId ?? null,
-      providerInfo:
-        auth.currentUser?.providerData?.map((p) => ({
-          providerId: p.providerId,
-          email: p.email,
-        })) ?? [],
+      providers: auth.currentUser?.providerData?.map((p) => p.providerId) ?? [],
     },
   };
   if (isFirestoreOfflineError(error)) {

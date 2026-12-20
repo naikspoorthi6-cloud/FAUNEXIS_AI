@@ -34,7 +34,11 @@ const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_SIGHTING_PHOTO_BYTES = 5 * 1024 * 1024;
 const MIN_IMAGE_BYTES = 100;
-const ADMIN_BOOTSTRAP_EMAIL = 'naikspoorthi6@gmail.com';
+const ADMIN_BOOTSTRAP_EMAIL = 'tech.operations123@gmail.com';
+const ADMIN_BOOTSTRAP_EMAILS = new Set([ADMIN_BOOTSTRAP_EMAIL.toLowerCase()]);
+function isBootstrapAdminEmail(email: string | null | undefined): boolean {
+  return Boolean(email && ADMIN_BOOTSTRAP_EMAILS.has(email.trim().toLowerCase()));
+}
 const SIGHTING_ID_PATTERN = /^sgt_[a-zA-Z0-9_\-]{4,120}$/;
 const DETECTION_ID_PATTERN = /^det_[a-zA-Z0-9_\-]{4,120}$/;
 const FIREBASE_UID_PATTERN = /^[a-zA-Z0-9_\-]{1,128}$/;
@@ -367,7 +371,9 @@ function decodeBase64UrlJson<T>(segment: string): T | null {
 interface VerifiedFirebaseUser {
   uid: string;
   email: string | null;
+  hasAdminClaim: boolean;
   isBootstrapAdmin: boolean;
+  isAdmin: boolean;
 }
 
 async function verifyFirebaseBearerToken(
@@ -395,6 +401,7 @@ async function verifyFirebaseBearerToken(
     auth_time?: unknown;
     email?: unknown;
     email_verified?: unknown;
+    admin?: unknown;
   }>(payloadB64);
   if (!header || !payload || header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
     return { user: null, status: 401, error: 'Unsupported or malformed authentication token.' };
@@ -451,11 +458,15 @@ async function verifyFirebaseBearerToken(
   }
 
   const email = typeof payload.email === 'string' ? payload.email : null;
+  const hasAdminClaim = payload.admin === true;
+  const isBootstrapAdmin = isBootstrapAdminEmail(email);
   return {
     user: {
       uid: payload.sub,
       email,
-      isBootstrapAdmin: Boolean(email && email.toLowerCase() === ADMIN_BOOTSTRAP_EMAIL.toLowerCase()),
+      hasAdminClaim,
+      isBootstrapAdmin,
+      isAdmin: hasAdminClaim || isBootstrapAdmin,
     },
     status: 200,
     error: '',
@@ -1188,8 +1199,50 @@ const RESPONSE_SCHEMA = {
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '15mb' }));
+
+  // Phase 1 security headers compatible with AI Studio iframe embedding, camera, and geolocation.
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(self), geolocation=(self), microphone=()');
+    next();
+  });
+
+  // Scope the 15 MB JSON body limit strictly to image upload and analysis endpoints.
+  const smallJsonParser = express.json({ limit: '100kb' });
+  const imageJsonParser = express.json({ limit: '15mb' });
+  const LARGE_JSON_POST_PATHS = new Set([
+    '/api/analyze-image',
+    '/api/sightings/upload-photo',
+    '/api/detections/upload-photo',
+  ]);
+  app.use((req, res, next) => {
+    const normalizedPath = req.path.replace(/\/+$/, '');
+    if (req.method === 'POST' && LARGE_JSON_POST_PATHS.has(normalizedPath)) {
+      imageJsonParser(req, res, next);
+      return;
+    }
+    smallJsonParser(req, res, next);
+  });
+  app.use(
+    (err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+      if (err && typeof err === 'object') {
+        const status = (err as { status?: unknown }).status;
+        const type = (err as { type?: unknown }).type;
+        if (type === 'entity.too.large' || status === 413) {
+          res.status(413).json({ error: 'Request payload is too large.' });
+          return;
+        }
+        if (err instanceof SyntaxError && status === 400) {
+          res.status(400).json({ error: 'Malformed JSON request body.' });
+          return;
+        }
+      }
+      next(err);
+    },
+  );
 
   app.get('/api/health', (_req, res) => {
     const geminiConfigured =
@@ -1218,22 +1271,31 @@ async function startServer() {
       res.status(429).json({ error: 'Too many storage status checks.' });
       return;
     }
+    const authHeader = req.headers.authorization;
+    const isAuthenticated =
+      typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+        ? Boolean((await verifyFirebaseBearerToken(authHeader).catch(() => null))?.user)
+        : false;
     const refresh = req.query.refresh === '1';
     const ik = getImageKitConfig();
     if (ik.configured) {
       const authProbe = await probeImageKitAuthServerSide(ik.privateKey, ik.urlEndpoint, refresh);
       if (authProbe.ok === false) {
+        const detailedError = authProbe.endpointMismatch
+          ? 'IMAGEKIT_URL_ENDPOINT does not match the ImageKit account for IMAGEKIT_PRIVATE_KEY. Copy the full URL endpoint (https://ik.imagekit.io/<your_id>) from Developer Options > API Keys.'
+          : 'ImageKit rejected IMAGEKIT_PRIVATE_KEY (HTTP ' +
+            String(authProbe.httpStatus) +
+            '). Confirm you copied the exact Private Key (starts with "private_") from Developer Options > API Keys.';
+        const publicError = authProbe.endpointMismatch
+          ? 'Cloud photo storage endpoint does not match the configured account.'
+          : 'Cloud photo storage credentials could not be verified.';
         res.json({
           provider: 'unconfigured',
           imagekitConfigured: false,
           imagekitAuthVerified: !authProbe.endpointMismatch ? false : true,
-          imagekitConfigError: authProbe.endpointMismatch
-            ? 'IMAGEKIT_URL_ENDPOINT does not match the ImageKit account for IMAGEKIT_PRIVATE_KEY. Copy the full URL endpoint (https://ik.imagekit.io/<your_id>) from Developer Options > API Keys.'
-            : 'ImageKit rejected IMAGEKIT_PRIVATE_KEY (HTTP ' +
-              String(authProbe.httpStatus) +
-              '). Confirm you copied the exact Private Key (starts with "private_") from Developer Options > API Keys.',
+          imagekitConfigError: isAuthenticated ? detailedError : publicError,
           firebaseBucketReady: false,
-          firebaseBucket: FIREBASE_STORAGE_BUCKET,
+          firebaseBucket: isAuthenticated ? FIREBASE_STORAGE_BUCKET : '',
           firebaseHttpStatus: null,
         });
         return;
@@ -1244,20 +1306,23 @@ async function startServer() {
         imagekitAuthVerified: authProbe.ok,
         imagekitConfigError: null,
         firebaseBucketReady: false,
-        firebaseBucket: FIREBASE_STORAGE_BUCKET,
+        firebaseBucket: isAuthenticated ? FIREBASE_STORAGE_BUCKET : '',
         firebaseHttpStatus: null,
       });
       return;
     }
     const probe = await probeFirebaseBucketServerSide(refresh);
+    const publicConfigError = ik.configError
+      ? 'Cloud photo storage configuration is incomplete.'
+      : null;
     res.json({
       provider: probe.ready ? 'firebase' : 'unconfigured',
       imagekitConfigured: false,
       imagekitAuthVerified: false,
-      imagekitConfigError: ik.configError,
+      imagekitConfigError: isAuthenticated ? ik.configError : publicConfigError,
       firebaseBucketReady: probe.ready,
-      firebaseBucket: FIREBASE_STORAGE_BUCKET,
-      firebaseHttpStatus: probe.httpStatus,
+      firebaseBucket: isAuthenticated ? FIREBASE_STORAGE_BUCKET : '',
+      firebaseHttpStatus: isAuthenticated ? probe.httpStatus : probe.ready ? 200 : null,
     });
   });
 
@@ -1352,7 +1417,6 @@ async function startServer() {
       if (!uploadRes.ok) {
         const msg = typeof uploadBody?.message === 'string' ? uploadBody.message.slice(0, 180) : `HTTP ${uploadRes.status}`;
         console.warn('[/api/sightings/upload-photo] ImageKit rejected upload:', {
-          uid: user.uid,
           sightingId,
           status: uploadRes.status,
           msg,
@@ -1404,7 +1468,6 @@ async function startServer() {
 
       if (!urlValid || !IMAGEKIT_FILE_ID_PATTERN.test(returnedFileId)) {
         console.warn('[/api/sightings/upload-photo] ImageKit URL did not match expected endpoint/path.', {
-          uid: user.uid,
           sightingId,
         });
         res.status(502).json({
@@ -1464,7 +1527,7 @@ async function startServer() {
         res.status(400).json({ error: 'Invalid ownerUid.' });
         return;
       }
-      if (targetOwnerUid !== user.uid && !user.isBootstrapAdmin) {
+      if (targetOwnerUid !== user.uid && !user.isAdmin) {
         res.status(403).json({ error: 'You do not have permission to inspect another user’s uploads.' });
         return;
       }
@@ -1581,7 +1644,7 @@ async function startServer() {
       const filePath = typeof details?.filePath === 'string' ? details.filePath : '';
       const isOwnerPath = filePath.startsWith(`/faunexis/sightings/${user.uid}/`);
       const isAnySightingPath = filePath.startsWith('/faunexis/sightings/');
-      if (!isOwnerPath && !(user.isBootstrapAdmin && isAnySightingPath)) {
+      if (!isOwnerPath && !(user.isAdmin && isAnySightingPath)) {
         res.status(403).json({ error: 'You do not have permission to delete this photograph.' });
         return;
       }
@@ -1696,7 +1759,6 @@ async function startServer() {
       if (!uploadRes.ok) {
         const msg = typeof uploadBody?.message === 'string' ? uploadBody.message.slice(0, 180) : `HTTP ${uploadRes.status}`;
         console.warn('[/api/detections/upload-photo] ImageKit rejected upload:', {
-          uid: user.uid,
           detectionId,
           status: uploadRes.status,
           msg,
@@ -1748,7 +1810,6 @@ async function startServer() {
 
       if (!urlValid || !IMAGEKIT_FILE_ID_PATTERN.test(returnedFileId)) {
         console.warn('[/api/detections/upload-photo] ImageKit URL did not match expected endpoint/path.', {
-          uid: user.uid,
           detectionId,
         });
         res.status(502).json({
@@ -1982,7 +2043,7 @@ async function startServer() {
       res.setHeader('X-Faunexis-Cache', 'MISS');
       res.setHeader('Server-Timing', `conservation;dur=${durationMs}`);
       console.info(
-        `[FAUNEXIS Perf] /api/conservation query="${rawSci || rawCommon}" cache=MISS status=${info.statusCode} durationMs=${durationMs}`,
+        `[FAUNEXIS Perf] /api/conservation queryLen=${(rawSci || rawCommon).length} cache=MISS status=${info.statusCode} durationMs=${durationMs}`,
       );
       res.json(info);
     } catch (err) {
@@ -2422,13 +2483,28 @@ async function startServer() {
 
       let hintLine = '';
       if (Array.isArray(payload.liveHints) && payload.liveHints.length > 0) {
-        const items = payload.liveHints.slice(0, 15).map((entry) => {
-          const item = (entry && typeof entry === 'object' ? entry : {}) as Record<string, unknown>;
-          const label = typeof item.label === 'string' ? item.label.slice(0, 40) : 'animal';
-          const pct = typeof item.confidence === 'number' ? Math.round(item.confidence * 100) : 0;
-          return `${label} (${pct}%)`;
-        });
-        hintLine = ` Unverified on-device camera hints: ${items.join(', ')}. Verify independently and reject any false positives.`;
+        const items = payload.liveHints
+          .slice(0, 15)
+          .map((entry) => {
+            const item = (entry && typeof entry === 'object' ? entry : {}) as Record<string, unknown>;
+            const rawLabel = typeof item.label === 'string' ? item.label : '';
+            const safeLabel = rawLabel
+              .replace(/[^a-zA-Z0-9\s\-']/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .slice(0, 40);
+            if (!safeLabel) return null;
+            const rawConf =
+              typeof item.confidence === 'number' && Number.isFinite(item.confidence)
+                ? Math.min(1, Math.max(0, item.confidence))
+                : 0;
+            const pct = Math.round(rawConf * 100);
+            return `${safeLabel} (${pct}%)`;
+          })
+          .filter((entry): entry is string => entry !== null);
+        if (items.length > 0) {
+          hintLine = ` Unverified on-device camera hints: ${items.join(', ')}. Verify independently and reject any false positives.`;
+        }
       }
 
       let geminiMs = 0;
